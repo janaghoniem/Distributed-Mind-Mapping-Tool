@@ -82,8 +82,10 @@
 // }
 
 // startServer();
-
-require('dotenv').config();
+// AT THE VERY TOP OF server.js
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
+//require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const cors = require('cors');
