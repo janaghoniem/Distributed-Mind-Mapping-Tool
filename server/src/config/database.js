@@ -10,7 +10,7 @@ async function connectDatabase() {
     try {
         await mongoose.connect(uri, {
             maxPoolSize: 10,
-            serverSelectionTimeoutMS: 5000,
+            serverSelectionTimeoutMS: 10000,
         });
 
         logger.info('MongoDB connected successfully');

@@ -8,7 +8,7 @@ const logger = console;
 
 const SERVER_URL = 'http://localhost:3000';
 const MAP_ID = 'test_map';
-const NODE_ID = 'node123';
+const NODE_ID = 'conflict_test_node';
 
 (async () => {
   try {
@@ -16,53 +16,29 @@ const NODE_ID = 'node123';
     await connectDatabase();
     logger.log('✅ DB connected');
 
-    // 2️⃣ Check initial node count
-    const initialCount = await Node.countDocuments({ mapId: MAP_ID });
-    logger.log(`📊 Initial node count: ${initialCount}`);
-
-    // 3️⃣ Create test node
-    let testNode = await Node.findOne({ nodeId: NODE_ID });
-    if (!testNode) {
-      testNode = new Node({
-        nodeId: NODE_ID,
-        mapId: MAP_ID,
-        content: 'Initial Content',
-        position: { x: 0, y: 0 },
-        style: { color: '#ff0000', shape: 'circle' },
-        isDeleted: false,
-      });
-      await testNode.save();
-      logger.log('💾 Test node created');
-    } else {
-      logger.log('ℹ️ Test node already exists');
-    }
-
-    // Verify it was saved
-    const afterCreateCount = await Node.countDocuments({ mapId: MAP_ID });
-    logger.log(`📊 Node count after creation: ${afterCreateCount}`);
+    // 2️⃣ Clean up any existing test node
+    await Node.deleteOne({ nodeId: NODE_ID });
+    
+    // 3️⃣ Create fresh test node
+    const testNode = new Node({
+      nodeId: NODE_ID,
+      mapId: MAP_ID,
+      content: 'Initial Content',
+      label: 'Initial Label',
+      position: { x: 0, y: 0 },
+      style: { color: '#ff0000', shape: 'circle' },
+      vectorClock: { initial: 0 },
+      isDeleted: false,
+    });
+    await testNode.save();
+    logger.log('💾 Fresh test node created');
 
     // 4️⃣ Connect two clients
     const socket1 = io(SERVER_URL, { query: { userId: 'user1' } });
     const socket2 = io(SERVER_URL, { query: { userId: 'user2' } });
 
-    // Listen for ALL events
     [socket1, socket2].forEach((socket, idx) => {
       socket.on('connect', () => logger.log(`✅ Socket${idx + 1} connected`));
-      
-      socket.on('disconnect', () => logger.log(`❌ Socket${idx + 1} disconnected`));
-      
-      socket.on('connect_error', (err) => 
-        logger.error(`❌ Socket${idx + 1} connection error:`, err.message)
-      );
-      
-      socket.on('error', (err) => 
-        logger.error(`❌ Socket${idx + 1} error:`, err)
-      );
-      
-      // Listen for success responses
-      socket.on('node:updated', (data) =>
-        logger.log(`✅ Socket${idx + 1} node:updated:`, JSON.stringify(data, null, 2))
-      );
       
       socket.on('operation:success', (data) =>
         logger.log(`✅ Socket${idx + 1} operation:success:`, JSON.stringify(data, null, 2))
@@ -73,7 +49,7 @@ const NODE_ID = 'node123';
       );
       
       socket.on('state:merged', (state) =>
-        logger.log(`🔀 Socket${idx + 1} state:merged:`, JSON.stringify(state, null, 2))
+        logger.log(`🔀 Socket${idx + 1} state:merged - nodes:`, state.nodes.length)
       );
     });
 
@@ -83,95 +59,105 @@ const NODE_ID = 'node123';
       new Promise((res) => socket2.on('connect', res)),
     ]);
 
-    logger.log('\n🟢 Sending concurrent updates...\n');
+    logger.log('\n═══════════════════════════════════');
+    logger.log('🧪 TEST 1: TRUE CONCURRENT UPDATES');
+    logger.log('═══════════════════════════════════\n');
 
-    // 6️⃣ Emit conflicting updates
+    // Send truly concurrent updates with IDENTICAL timestamps
+    const now = Date.now();
+    const timestamp = now;
+
+    logger.log('🟢 Sending concurrent updates with same timestamp...\n');
+
     socket1.emit('node:update', {
       nodeId: NODE_ID,
-      updates: { label: 'Label from User 1' },
+      updates: { label: 'User 1 Node' },  // 🎯 CHANGED
       mapId: MAP_ID,
       userId: 'user1',
-      vectorClock: { user1: 1 },
+      timestamp: timestamp,
+      vectorClock: { user1: 1, initial: 0 },
     });
 
     socket2.emit('node:update', {
       nodeId: NODE_ID,
-      updates: { label: 'Label from User 2' },
+      updates: { label: 'User 2 Node' },  // 🎯 CHANGED
       mapId: MAP_ID,
       userId: 'user2',
-      vectorClock: { user2: 1 },
+      timestamp: timestamp,
+      vectorClock: { user2: 1, initial: 0 },
     });
 
     logger.log('✅ Updates sent from both clients\n');
 
-    // 7️⃣ Wait and check multiple times
+    // 6️⃣ Wait and check
     setTimeout(async () => {
       logger.log('\n═══════════════════════════════════');
-      logger.log('📊 CHECKING DATABASE STATE (2s)');
+      logger.log('📊 DATABASE STATE AFTER TEST 1');
       logger.log('═══════════════════════════════════\n');
       
-      const count2s = await Node.countDocuments({ mapId: MAP_ID });
-      logger.log(`Node count: ${count2s}`);
-      
-      const allNodes = await Node.find({ mapId: MAP_ID }).lean();
-      allNodes.forEach(node => {
-        logger.log(`\nNode: ${node.nodeId}`);
-        logger.log(`  Label: ${node.label || 'N/A'}`);
-        logger.log(`  Content: ${node.content}`);
-        logger.log(`  VectorClock: ${JSON.stringify(node.vectorClock || {})}`);
-      });
-    }, 2000);
+      const node = await Node.findOne({ nodeId: NODE_ID }).lean();
+      logger.log(`Label: ${node.label || node.content}`);
+      logger.log(`VectorClock:`, node.vectorClock);
+      logger.log(`Version: ${node.version}\n`);
+    }, 3000);
 
+    // 7️⃣ Test 2: Sequential updates (should NOT conflict)
     setTimeout(async () => {
       logger.log('\n═══════════════════════════════════');
-      logger.log('📊 CHECKING DATABASE STATE (5s)');
+      logger.log('🧪 TEST 2: SEQUENTIAL UPDATES (NO CONFLICT)');
       logger.log('═══════════════════════════════════\n');
-      
-      const count5s = await Node.countDocuments({ mapId: MAP_ID });
-      logger.log(`Node count: ${count5s}`);
-      
-      const allNodes = await Node.find({ mapId: MAP_ID }).lean();
-      allNodes.forEach(node => {
-        logger.log(`\nNode: ${node.nodeId}`);
-        logger.log(`  Label: ${node.label || 'N/A'}`);
-        logger.log(`  Content: ${node.content}`);
-        logger.log(`  VectorClock: ${JSON.stringify(node.vectorClock || {})}`);
+
+      socket1.emit('node:update', {
+        nodeId: NODE_ID,
+        updates: { label: 'User 1 Sequential' },  // 🎯 CHANGED
+        mapId: MAP_ID,
+        userId: 'user1',
+        timestamp: Date.now(),
+        vectorClock: { user1: 2, user2: 1, initial: 0 },
       });
+
+      // Wait 500ms before second update
+      setTimeout(() => {
+        socket2.emit('node:update', {
+          nodeId: NODE_ID,
+          updates: { label: 'User 2 Sequential' },  // 🎯 CHANGED
+          mapId: MAP_ID,
+          userId: 'user2',
+          timestamp: Date.now(),
+          vectorClock: { user1: 2, user2: 2, initial: 0 },
+        });
+      }, 500);
     }, 5000);
 
-    // 8️⃣ Final check and cleanup
+    // 8️⃣ Final check
     setTimeout(async () => {
       logger.log('\n═══════════════════════════════════');
-      logger.log('📊 FINAL DATABASE STATE (10s)');
+      logger.log('📊 FINAL DATABASE STATE');
       logger.log('═══════════════════════════════════\n');
       
-      const finalCount = await Node.countDocuments({ mapId: MAP_ID });
-      logger.log(`Final node count: ${finalCount}`);
-      
-      const finalNodes = await Node.find({ mapId: MAP_ID }).lean();
-      finalNodes.forEach(node => {
-        logger.log(`\nNode: ${node.nodeId}`);
-        logger.log(`  Label: ${node.label || 'N/A'}`);
-        logger.log(`  Content: ${node.content}`);
-        logger.log(`  VectorClock: ${JSON.stringify(node.vectorClock || {})}`);
-        logger.log(`  Full object:`, JSON.stringify(node, null, 2));
-      });
+      const finalNode = await Node.findOne({ nodeId: NODE_ID }).lean();
+      logger.log('Full node:');
+      logger.log(`  nodeId: ${finalNode.nodeId}`);
+      logger.log(`  label: ${finalNode.label || finalNode.content}`);
+      logger.log(`  vectorClock:`, finalNode.vectorClock);
+      logger.log(`  version: ${finalNode.version}`);
+      logger.log(`  updatedAt: ${finalNode.updatedAt}\n`);
 
-      // DON'T clean up - let's see what happens
-      // await Node.deleteOne({ nodeId: NODE_ID });
-      logger.log('\n⚠️ NOT cleaning up - check your database manually');
+      // Cleanup
+      await Node.deleteOne({ nodeId: NODE_ID });
+      logger.log('🧹 Test node cleaned up');
 
-      // Disconnect clients
+      // Disconnect
       socket1.disconnect();
       socket2.disconnect();
       logger.log('🛑 Clients disconnected');
 
-      // Disconnect DB
       await mongoose.disconnect();
       logger.log('✅ DB disconnected, test finished');
       
       process.exit(0);
     }, 10000);
+
   } catch (err) {
     logger.error('❌ Test error:', err);
     process.exit(1);
