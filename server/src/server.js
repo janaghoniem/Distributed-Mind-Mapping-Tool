@@ -92,6 +92,7 @@ const cors = require('cors');
 
 const { connectDatabase } = require('./config/database');
 const HealthMonitor = require('./services/healthMonitor');
+const operationCleanup = require('./services/operationCleanup');
 const { setupWebSocket } = require('./websocket/socketHandler');
 
 // Import routes
@@ -143,6 +144,22 @@ async function startServer() {
     await connectDatabase();
     console.log('✅ Database connected');
 
+    // Initialize operation cleanup service (TTL indexes + scheduled cleanup)
+    try {
+      await operationCleanup.initializeTTLIndex();
+      
+      // Start scheduled cleanup job (runs every 5 minutes by default)
+      if (process.env.ENABLE_OPERATION_CLEANUP !== 'false') {
+        operationCleanup.startScheduledCleanup();
+        console.log('✅ Operation cleanup service started');
+      } else {
+        console.log('⚠️  Operation cleanup service disabled (ENABLE_OPERATION_CLEANUP=false)');
+      }
+    } catch (error) {
+      console.error('⚠️  Warning: Failed to initialize operation cleanup:', error.message);
+      console.log('   Server will continue, but old operations may accumulate.');
+    }
+
     // Start server
     server.listen(PORT, () => {
       console.log('');
@@ -154,6 +171,7 @@ async function startServer() {
       console.log(`🏥 Health:     http://localhost:${PORT}/health`);
       console.log(`🌐 CORS:       ${process.env.CLIENT_URL || 'http://localhost:5173'}`);
       console.log(`🗄️  Database:   Connected`);
+      console.log(`🧹 Cleanup:    ${process.env.ENABLE_OPERATION_CLEANUP !== 'false' ? 'Enabled' : 'Disabled'} (${operationCleanup.retentionPeriod}h retention)`);
       console.log('═══════════════════════════════════════════');
       console.log('');
     });
@@ -171,6 +189,7 @@ process.on('SIGINT', async () => {
   
   try {
     healthMonitor.stopMonitoring();
+    operationCleanup.stopScheduledCleanup();
     io.close();
     server.close();
     process.exit(0);
