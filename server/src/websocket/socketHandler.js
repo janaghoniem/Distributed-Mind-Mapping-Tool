@@ -1376,81 +1376,27 @@ class EnhancedSocketHandler {
 
       case 'edge:add':
         originalHandler = async (op) => {
-          try {
-            // Extract edge data - handle multiple formats
-            const edgeId = op.edge?.id || op.edgeId || `edge_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-            const source = op.edge?.source || op.source;
-            const target = op.edge?.target || op.target;
-            
-            if (!source || !target) {
-              throw new Error('Edge source and target are required');
-            }
-            
-            logger.info(`🔗 Adding edge: ${edgeId} from ${source} to ${target}`);
-            
-            // Check if edge already exists
-            const existingEdge = await Edge.findOne({ 
-              edgeId, 
-              mapId, 
-              isDeleted: false 
-            });
-            
-            if (existingEdge) {
-              logger.warn(`⚠️ Edge ${edgeId} already exists, skipping`);
-              return;
-            }
-            
-            const newEdge = new Edge({
-              edgeId,
-              mapId,
-              from: source,
-              to: target,
-              isDeleted: false
-            });
-            
-            await newEdge.save();
-            logger.info(`✅ Edge saved successfully: ${edgeId}`);
-            
-            // Broadcast to other clients
-            socket.broadcast.emit('edge:add', { 
-              edge: { id: edgeId, source, target }, 
-              userId: op.userId 
-            });
-          } catch (error) {
-            logger.error(`❌ Error adding edge:`, error);
-            throw error;
-          }
+          logger.info(`🔗 Adding edge: ${op.edge?.id}`);
+          const newEdge = new Edge({
+            edgeId: op.edge.id,
+            mapId,
+            from: op.edge.source,
+            to: op.edge.target,
+            isDeleted: false
+          });
+          await newEdge.save();
+          socket.broadcast.emit('edge:add', { edge: op.edge, userId: op.userId });
         };
         break;
 
       case 'edge:remove':
         originalHandler = async (op) => {
-          try {
-            // Extract edgeId from multiple possible locations
-            const edgeId = op.edgeId || op.edge?.id || op.id;
-            
-            if (!edgeId) {
-              throw new Error('Edge ID is required for removal');
-            }
-            
-            logger.info(`🗑️ Removing edge: ${edgeId}`);
-            
-            const result = await Edge.updateOne(
-              { edgeId, mapId },
-              { $set: { isDeleted: true, updatedAt: new Date() } }
-            );
-            
-            if (result.matchedCount === 0) {
-              logger.warn(`⚠️ Edge ${edgeId} not found for removal`);
-            } else {
-              logger.info(`✅ Edge ${edgeId} marked as deleted`);
-            }
-            
-            socket.broadcast.emit('edge:remove', { edgeId, userId: op.userId });
-          } catch (error) {
-            logger.error(`❌ Error removing edge:`, error);
-            throw error;
-          }
+          logger.info(`🗑️ Removing edge: ${op.edgeId}`);
+          await Edge.updateOne(
+            { edgeId: op.edgeId, mapId },
+            { $set: { isDeleted: true, updatedAt: new Date() } }
+          );
+          socket.broadcast.emit('edge:remove', { edgeId: op.edgeId, userId: op.userId });
         };
         break;
     }
@@ -1461,97 +1407,21 @@ class EnhancedSocketHandler {
     }, originalHandler);
   }
 
-  // Normalize operation structure for conflict resolver
-  static _normalizeOperationForConflictResolver(operation) {
-    const normalized = { ...operation };
-    
-    // Normalize edge operations - ensure both edge object and direct source/target exist
-    if (normalized.type === 'EDGE_ADD' || normalized.type === 'EDGE_CREATE') {
-      // Extract from edge object if present
-      if (normalized.edge) {
-        normalized.source = normalized.edge.source || normalized.edge.from || normalized.source;
-        normalized.target = normalized.edge.target || normalized.edge.to || normalized.target;
-        normalized.edgeId = normalized.edge.id || normalized.edgeId;
-      }
-      
-      // Also handle if source/target are already at top level (but not in edge object)
-      if (!normalized.source && normalized.from) {
-        normalized.source = normalized.from;
-      }
-      if (!normalized.target && normalized.to) {
-        normalized.target = normalized.to;
-      }
-    }
-    
-    // Normalize from payload if it exists (from pending operations)
-    if (normalized.payload && typeof normalized.payload === 'object') {
-      // Merge payload data into normalized
-      Object.assign(normalized, normalized.payload);
-      
-      // Re-extract edge data after merging payload
-      if ((normalized.type === 'EDGE_ADD' || normalized.type === 'EDGE_CREATE') && normalized.edge) {
-        normalized.source = normalized.edge.source || normalized.edge.from || normalized.source;
-        normalized.target = normalized.edge.target || normalized.edge.to || normalized.target;
-        normalized.edgeId = normalized.edge.id || normalized.edgeId;
-      }
-    }
-    
-    return normalized;
-  }
-
-  // Normalize resolved operation back to handler format
-  static _normalizeOperationForHandler(operation) {
-    const normalized = { ...operation };
-    
-    // Ensure edge operations have the edge object structure
-    if (normalized.type === 'EDGE_ADD' || normalized.type === 'EDGE_CREATE') {
-      // If edge object doesn't exist, create it from available data
-      if (!normalized.edge) {
-        const edgeId = normalized.edgeId || normalized.id || `edge_${Date.now()}`;
-        const source = normalized.source || normalized.from;
-        const target = normalized.target || normalized.to;
-        
-        if (source && target) {
-          normalized.edge = {
-            id: edgeId,
-            source: source,
-            target: target
-          };
-        }
-      } else {
-        // Ensure edge object has all required fields
-        normalized.edge.id = normalized.edge.id || normalized.edgeId || normalized.id;
-        normalized.edge.source = normalized.edge.source || normalized.edge.from || normalized.source;
-        normalized.edge.target = normalized.edge.target || normalized.edge.to || normalized.target;
-      }
-      
-      // Also preserve direct fields for backward compatibility
-      normalized.edgeId = normalized.edgeId || normalized.edge?.id;
-      normalized.source = normalized.source || normalized.edge?.source;
-      normalized.target = normalized.target || normalized.edge?.target;
-    }
-    
-    return normalized;
-  }
-
   // Conflict resolution core
   static async handleWithConflictResolution(socket, operation, originalHandler) {
     try {
       const mapId = operation.mapId || DEFAULT_MAP_ID;
-      const enhancedOp = this._normalizeOperationForConflictResolver({
+      const enhancedOp = {
         ...operation,
         mapId,
         timestamp: operation.timestamp || Date.now(),
         vectorClock: operation.vectorClock || operation.vc || {},
         userId: operation.userId || socket.id,
         id: operation.id || `op_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
-      });
+      };
 
       logger.info(`🔍 Processing operation type: ${enhancedOp.type}, vectorClock:`, enhancedOp.vectorClock);
       logger.info(`🆔 Operation ID: ${enhancedOp.id}`);
-      if (enhancedOp.type === 'EDGE_ADD' || enhancedOp.type === 'EDGE_CREATE') {
-        logger.info(`🔗 Edge operation - source: ${enhancedOp.source}, target: ${enhancedOp.target}, edge:`, enhancedOp.edge);
-      }
 
       // 🔧 FIX: Log operation FIRST as 'pending' so other concurrent ops can find it
       logger.info(`📝 Logging operation as 'pending'...`);
@@ -1563,22 +1433,9 @@ class EnhancedSocketHandler {
 
       if (pendingOps.length > 0) {
         logger.info(`🔀 Concurrent operations detected: ${pendingOps.length + 1} total`);
-        
-        // Normalize pending operations for conflict resolver
-        const normalizedPendingOps = pendingOps.map(op => {
-          const normalized = this._normalizeOperationForConflictResolver({
-            ...op.payload || op,
-            id: op.operationId,
-            vectorClock: op.vectorClock,
-            userId: op.userId,
-            timestamp: op.timestamp || op.createdAt
-          });
-          return normalized;
-        });
-        
         const mergeResult = await conflictResolver.mergeConcurrentOperations(
           mapId,
-          [...normalizedPendingOps, enhancedOp],
+          [...pendingOps, enhancedOp],
           { strategy: 'crdt_auto', currentState: await this._getCurrentState(mapId) }
         );
 
@@ -1599,9 +1456,7 @@ class EnhancedSocketHandler {
         for (const resolved of mergeResult.resolved) {
           if (resolved.operation) {
             logger.info(`🔧 Applying resolved operation`);
-            // Normalize resolved operation back to handler format
-            const normalizedResolved = this._normalizeOperationForHandler(resolved.operation);
-            await originalHandler(normalizedResolved);
+            await originalHandler(resolved.operation);
           }
         }
 
@@ -1615,8 +1470,7 @@ class EnhancedSocketHandler {
       } else {
         // NO CONCURRENT OPERATIONS - just execute the handler
         logger.info(`✅ No conflicts detected, executing handler directly`);
-        const normalizedForHandler = this._normalizeOperationForHandler(enhancedOp);
-        await originalHandler(normalizedForHandler);
+        await originalHandler(enhancedOp);
 
         // Emit success to client
         socket.emit('operation:success', {
@@ -1631,7 +1485,6 @@ class EnhancedSocketHandler {
 
     } catch (error) {
       logger.error('❌ Enhanced handler error:', error);
-      logger.error('Error stack:', error.stack);
       socket.emit('operation:error', { operationId: operation.id, error: error.message });
       if (operation.id) {
         await this._updateOperationStatus(operation.id, 'failed');
@@ -1651,7 +1504,7 @@ class EnhancedSocketHandler {
       logger.info(`  Searching from: ${new Date(fiveSecondsAgo).toISOString()}`);
 
       // 🔥 FIX 1 — The missing database query
-      const recentOps = await Operation.find({
+      const recentOps = await OperationModel.find({
         mapId,
         status: { $in: ['pending', 'logged'] },
         operationId: { $ne: currentOp.id }, // avoid comparing to itself
@@ -1703,19 +1556,10 @@ class EnhancedSocketHandler {
               ? vectorClockService.toObject(op.vectorClock)
               : op.vectorClock;
 
-          // Extract the operation data from payload if it exists
-          const opData = op.toObject();
-          const payload = opData.payload || {};
-          
-          // Merge payload with operation data, prioritizing payload
           return {
-            ...opData,
-            ...payload,
+            ...op.toObject(),
             vectorClock,
-            userId: op.userId || payload.userId,
-            operationId: opData.operationId || payload.id,
-            id: opData.operationId || payload.id,
-            timestamp: opData.timestamp || opData.createdAt || payload.timestamp
+            userId: op.userId
           };
         });
 

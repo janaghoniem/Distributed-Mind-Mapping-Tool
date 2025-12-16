@@ -332,14 +332,7 @@ class ConflictResolver {
    * @private
    */
   _detectEdgeCreateConflict(operation, state) {
-    // Extract source and target from multiple possible locations
-    const source = operation.source || operation.edge?.source || operation.edge?.from;
-    const target = operation.target || operation.edge?.target || operation.edge?.to;
-    
-    if (!source || !target) {
-      logger.warn('Edge create conflict detection: missing source or target', operation);
-      return null;
-    }
+    const { source, target } = operation;
     
     // Check if edge already exists
     const existingEdge = Object.values(state.edges || {}).find(
@@ -650,25 +643,9 @@ class ConflictResolver {
   _applyEdgeCreate(draft, operation) {
     if (!draft.edges) draft.edges = {};
     
-    // Extract edge data from multiple possible locations
     const edgeId = operation.edgeId || operation.edge?.id || `edge_${Date.now()}`;
-    const source = operation.source || operation.edge?.source || operation.edge?.from;
-    const target = operation.target || operation.edge?.target || operation.edge?.to;
-    
-    if (!source || !target) {
-      logger.warn('Edge create: missing source or target', operation);
-      return;
-    }
-    
-    // Check if edge already exists to avoid duplicates
-    const existingEdge = Object.values(draft.edges).find(
-      edge => edge.source === source && edge.target === target && !edge.isDeleted
-    );
-    
-    if (existingEdge) {
-      logger.info(`Edge already exists in CRDT: ${source} -> ${target}`);
-      return;
-    }
+    const source = operation.source || operation.edge?.from;
+    const target = operation.target || operation.edge?.to;
     
     draft.edges[edgeId] = {
       id: edgeId,
