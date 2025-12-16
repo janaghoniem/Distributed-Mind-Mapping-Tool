@@ -1377,15 +1377,17 @@ class EnhancedSocketHandler {
       case 'edge:add':
         originalHandler = async (op) => {
           logger.info(`🔗 Adding edge: ${op.edge?.id}`);
+          // Support both op.edge (recommended) and op.source/op.target (legacy)
+          const edgeData = op.edge || { id: op.edgeId || `edge_${Date.now()}`, source: op.source, target: op.target };
           const newEdge = new Edge({
-            edgeId: op.edge.id,
+            edgeId: edgeData.id || edgeData.edgeId || `edge_${Date.now()}`,
             mapId,
-            from: op.edge.source,
-            to: op.edge.target,
+            from: edgeData.source,
+            to: edgeData.target,
             isDeleted: false
           });
           await newEdge.save();
-          socket.broadcast.emit('edge:add', { edge: op.edge, userId: op.userId });
+          socket.broadcast.emit('edge:add', { edge: { id: newEdge.edgeId, source: edgeData.source, target: edgeData.target }, userId: op.userId });
         };
         break;
 
@@ -1467,6 +1469,17 @@ class EnhancedSocketHandler {
         for (const op of pendingOps) {
           await this._updateOperationStatus(op.operationId, 'applied');
         }
+
+        // Acknowledge the original sender that their op was applied
+        try {
+          socket.emit('op:ack', {
+            opId: enhancedOp.opId || enhancedOp.id,
+            event: enhancedOp.type,
+            success: true,
+            operationId: enhancedOp.id,
+            timestamp: Date.now()
+          });
+        } catch (e) { /* ignore */ }
       } else {
         // NO CONCURRENT OPERATIONS - just execute the handler
         logger.info(`✅ No conflicts detected, executing handler directly`);
@@ -1481,6 +1494,17 @@ class EnhancedSocketHandler {
 
         // Update status to 'applied'
         await this._updateOperationStatus(enhancedOp.id, 'applied');
+
+        // Acknowledge the original sender that their op was applied
+        try {
+          socket.emit('op:ack', {
+            opId: enhancedOp.opId || enhancedOp.id,
+            event: enhancedOp.type,
+            success: true,
+            operationId: enhancedOp.id,
+            timestamp: Date.now()
+          });
+        } catch (e) { /* ignore */ }
       }
 
     } catch (error) {

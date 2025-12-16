@@ -40,3 +40,12 @@
 .read-the-docs {
   color: #888;
 }
+
+/* Context menu animation */
+@keyframes menu-appear {
+  from { transform: scale(0.96); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+.menu-appear {
+  animation: menu-appear 140ms ease-out both;
+}

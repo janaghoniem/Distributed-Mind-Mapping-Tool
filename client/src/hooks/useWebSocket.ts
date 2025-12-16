@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { useMindMapStore } from '../store/useMindMapStore';
 import type { Node, Edge } from '../types';
+import offlineSync from '../services/offlineSync';
+import clientVC from '../services/clientVectorClock';
 
 interface UseWebSocketOptions {
   url: string;
@@ -44,6 +46,38 @@ export const useWebSocket = ({ url, userId, mapId, onConnect, onDisconnect, onEr
       
       // Request initial sync
       socket.emit('sync:request', { mapId });
+      // Flush queued offline operations on reconnect, wait for server ack per op
+      (async () => {
+        try {
+          const storeState = useMindMapStore.getState();
+          storeState.setSyncing(true);
+
+          await offlineSync.flushQueue((event, payload) => {
+            return new Promise((resolve, reject) => {
+              // set a timeout for ack
+              const timeout = setTimeout(() => {
+                socket.off('op:ack', onAck);
+                reject(new Error('Ack timeout'));
+              }, 5000);
+
+              const onAck = (ack) => {
+                if (ack && ack.opId === payload.opId) {
+                  clearTimeout(timeout);
+                  socket.off('op:ack', onAck);
+                  resolve(ack);
+                }
+              };
+
+              socket.on('op:ack', onAck);
+              socket.emit(event, payload);
+            });
+          });
+        } catch (err) {
+          console.warn('Failed to flush offline queue', err);
+        } finally {
+          useMindMapStore.getState().setSyncing(false);
+        }
+      })();
     });
 
     socket.on('disconnect', () => {
@@ -143,10 +177,22 @@ export const useWebSocket = ({ url, userId, mapId, onConnect, onDisconnect, onEr
 
   // Emit functions
   const emit = (event: string, data: any) => {
+    // Always attach metadata and opId
+    const opId = `${userId}_${Date.now()}_${Math.random().toString(36).substr(2,9)}`;
+    const payload = {
+      ...data,
+      userId,
+      timestamp: Date.now(),
+      opId,
+      vectorClock: clientVC.increment(userId)
+    };
+
     if (socketRef.current?.connected) {
-      socketRef.current.emit(event, { ...data, userId });
+      socketRef.current.emit(event, payload);
     } else {
-      console.warn('⚠️ Socket not connected, cannot emit:', event);
+      // Enqueue for later delivery
+      console.warn('⚠️ Socket not connected, queuing op:', event, opId);
+      offlineSync.enqueueOperation({ event, payload }).catch(err => console.warn('Queue error', err));
     }
   };
 
@@ -169,9 +215,15 @@ export const useWebSocket = ({ url, userId, mapId, onConnect, onDisconnect, onEr
     emit('node:move', { nodeId, position });
   };
 
-  const emitEdgeAdd = (source: string, target: string) => {
-    console.log('📤 EMIT: edge:add', `${source} -> ${target}`);
-    emit('edge:add', { source, target });
+  const emitEdgeAdd = (edgeOrSource: any, maybeTarget?: string) => {
+    if (edgeOrSource && edgeOrSource.id && edgeOrSource.source && edgeOrSource.target) {
+      console.log('📤 EMIT: edge:add', edgeOrSource.id);
+      emit('edge:add', { edge: edgeOrSource });
+    } else {
+      // fallback for older calls: (source, target)
+      console.log('📤 EMIT: edge:add (fallback)', edgeOrSource, maybeTarget);
+      emit('edge:add', { source: edgeOrSource, target: maybeTarget });
+    }
   };
 
   const emitEdgeRemove = (edgeId: string) => {
@@ -185,17 +237,16 @@ export const useWebSocket = ({ url, userId, mapId, onConnect, onDisconnect, onEr
 
   // Connect emit functions to store on mount
   useEffect(() => {
-    if (isConnected) {
-      console.log('🔗 Connecting emit functions to store');
-      store.setEmitFunctions({
-        emitNodeAdd,
-        emitNodeRemove,
-        emitNodeUpdate,
-        emitNodeMove,
-        emitEdgeAdd,
-        emitEdgeRemove,
-      });
-    }
+    // Always set emit functions to wrappers that will queue when offline
+    console.log('🔗 Connecting emit functions to store (wrappers)');
+    store.setEmitFunctions({
+      emitNodeAdd,
+      emitNodeRemove,
+      emitNodeUpdate,
+      emitNodeMove,
+      emitEdgeAdd,
+      emitEdgeRemove,
+    });
   }, [isConnected]);
 
   return {

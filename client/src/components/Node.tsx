@@ -1,5 +1,6 @@
 // client/src/components/Node.tsx
 import React, { useRef, useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { useMindMapStore } from '../store/useMindMapStore';
 import type { Node as MindNode } from '../types';
 import { getRandomColor } from '../utils/graphHelpers';
@@ -27,6 +28,7 @@ const Node: React.FC<{ node: MindNode }> = ({ node }) => {
   const [isColorMenuOpen, setIsColorMenuOpen] = useState(false); // Submenu state
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false); // Submenu state
   const inputRef = useRef<HTMLInputElement>(null);
+  const firstButtonRef = useRef<HTMLButtonElement | null>(null);
   
   const {
     selectedNodeId,
@@ -52,9 +54,13 @@ const Node: React.FC<{ node: MindNode }> = ({ node }) => {
     setIsMenuOpen(true);
     // Reset submenus when main menu opens
     setIsColorMenuOpen(false);
-    setIsShapeMenuOpen(false);
+    if (isMenuOpen) {
+      setIsMenuOpen(false);
+      setIsColorMenuOpen(false);
+      setIsShapeMenuOpen(false);
+    }
   };
-  
+
   // Closes menu on any global click outside the menu
   const handleGlobalClick = useMemo(() => () => {
     if (isMenuOpen) {
@@ -66,6 +72,25 @@ const Node: React.FC<{ node: MindNode }> = ({ node }) => {
     window.addEventListener('click', handleGlobalClick);
     return () => window.removeEventListener('click', handleGlobalClick);
   }, [handleGlobalClick]);
+  // Close menu on Escape
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isMenuOpen) setIsMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isMenuOpen]);
+
+  // Close menu on resize/scroll to avoid misplaced menu
+  useEffect(() => {
+    const closeOnResize = () => setIsMenuOpen(false);
+    window.addEventListener('resize', closeOnResize);
+    window.addEventListener('scroll', closeOnResize, true);
+    return () => {
+      window.removeEventListener('resize', closeOnResize);
+      window.removeEventListener('scroll', closeOnResize, true);
+    };
+  }, []);
   // Auto-focus and select text when editing starts
 // In Node.tsx, replace the useEffect for editing with this version:
 
@@ -81,12 +106,31 @@ useEffect(() => {
   }
 }, [isEditing]);
 
+  // Focus the first button when menu opens
+  useEffect(() => {
+    if (isMenuOpen) {
+      requestAnimationFrame(() => {
+        firstButtonRef.current?.focus();
+      });
+    }
+  }, [isMenuOpen]);
+
+// Keep the local input label in-sync with prop updates
+useEffect(() => {
+  // Only sync when not actively editing so we don't stomp user edits mid-typing
+  if (!isEditing) {
+    setLabel(node.label);
+  }
+}, [node.label, isEditing]);
+
   const handleDelete = () => {
     removeNode(node.id);
     setIsMenuOpen(false);
   };
 
   const handleRename = () => {
+    // ensure the input shows the latest label when opening rename
+    setLabel(node.label);
     setIsEditing(true);
     setIsMenuOpen(false);
   };
@@ -160,6 +204,8 @@ const handleDoubleClick = (e: React.MouseEvent) => {
   console.log("Double click detected on node");
   e.preventDefault(); 
   e.stopPropagation(); 
+  // ensure the input is seeded with the latest label and enter edit mode
+  setLabel(node.label);
   setIsEditing(true);
 };
 
@@ -182,6 +228,16 @@ const handleDoubleClick = (e: React.MouseEvent) => {
   };
 
   const handleNodeKeyDown = (e: React.KeyboardEvent<SVGGElement>) => {
+    // Open context menu with ContextMenu key or Shift+F10
+    if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      e.preventDefault();
+      setMenuPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+      setIsMenuOpen(true);
+      setIsColorMenuOpen(false);
+      setIsShapeMenuOpen(false);
+      return;
+    }
+
     if (isSelected) {
       if (e.key === 'Delete' || e.key === 'Backspace') {
         removeNode(node.id);
@@ -248,126 +304,122 @@ const handleDoubleClick = (e: React.MouseEvent) => {
       
       <NodeVisual />
 
-      {/* --- CONTEXT MENU UI (Foreign Object) --- */}
-      {isMenuOpen && (
-        <foreignObject x={-node.position.x} y={-node.position.y} width="100vw" height="100vh">
-          <div
-            style={{
-              position: 'absolute',
-              left: menuPosition.x,
-              top: menuPosition.y,
-              zIndex: 100,
-            }}
-            className="bg-white rounded-lg shadow-xl py-1 w-40 text-sm ring-1 ring-gray-900 ring-opacity-5"
-            onClick={(e) => e.stopPropagation()} // Prevent global click listener from closing immediately
+      {/* --- CONTEXT MENU (Portal) --- */}
+      {isMenuOpen && createPortal(
+        <div
+          style={{ position: 'fixed', left: menuPosition.x, top: menuPosition.y, zIndex: 1000 }}
+          className="bg-white rounded-lg shadow-xl py-1 w-40 text-sm ring-1 ring-gray-900 ring-opacity-5 transform transition-all duration-150 scale-100 opacity-100 menu-appear"
+          onClick={(e) => e.stopPropagation()}
+          role="menu"
+          aria-label="Node context menu"
+        >
+          <button
+            ref={firstButtonRef}
+            onClick={handleDelete}
+            className="w-full text-left px-4 py-2 hover:bg-red-50 text-red-600"
+          >
+            Delete Node
+          </button>
+          <button
+            onClick={handleRename}
+            className="w-full text-left px-4 py-2 hover:bg-gray-100"
+          >
+            Rename
+          </button>
+
+          {/* --- TEXT FORMATTING OPTIONS --- */}
+          <div className="flex justify-around border-t border-gray-100 mt-1 pt-1">
+              <button
+                  onClick={() => handleFormat('bold')}
+                  className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.bold ? 'font-bold text-blue-600' : 'text-gray-700'}`}
+              >
+                  B
+              </button>
+              <button
+                  onClick={() => handleFormat('italic')}
+                  className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.italic ? 'italic text-blue-600' : 'text-gray-700'}`}
+              >
+                  I
+              </button>
+              <button
+                  onClick={() => handleFormat('underline')}
+                  className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.underline ? 'underline text-blue-600' : 'text-gray-700'}`}
+              >
+                  U
+              </button>
+          </div>
+          
+          {/* --- RECOLOR SUBMENU (ON HOVER) --- */}
+          <div 
+            className="relative border-t border-gray-100 mt-1 pt-1"
+            onMouseEnter={() => setIsColorMenuOpen(true)}
+            onMouseLeave={() => setIsColorMenuOpen(false)}
           >
             <button
-              onClick={handleDelete}
-              className="w-full text-left px-4 py-2 hover:bg-red-50 text-red-600"
+              className="w-full text-left px-4 py-2 hover:bg-gray-100 flex justify-between items-center"
+              onClick={(e) => { e.stopPropagation(); handleRecolor(getRandomColor()); }} 
             >
-              Delete Node
+              Recolor
+              <span className="text-xs text-gray-400">►</span>
             </button>
-            <button
-              onClick={handleRename}
-              className="w-full text-left px-4 py-2 hover:bg-gray-100"
-            >
-              Rename
-            </button>
-
-            {/* --- TEXT FORMATTING OPTIONS --- */}
-            <div className="flex justify-around border-t border-gray-100 mt-1 pt-1">
-                <button
-                    onClick={() => handleFormat('bold')}
-                    className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.bold ? 'font-bold text-blue-600' : 'text-gray-700'}`}
-                >
-                    B
-                </button>
-                <button
-                    onClick={() => handleFormat('italic')}
-                    className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.italic ? 'italic text-blue-600' : 'text-gray-700'}`}
-                >
-                    I
-                </button>
-                <button
-                    onClick={() => handleFormat('underline')}
-                    className={`p-2 hover:bg-gray-100 rounded text-base ${node.textStyle?.underline ? 'underline text-blue-600' : 'text-gray-700'}`}
-                >
-                    U
-                </button>
-            </div>
             
-            {/* --- RECOLOR SUBMENU (ON HOVER) --- */}
-            <div 
-              className="relative border-t border-gray-100 mt-1 pt-1"
-              onMouseEnter={() => setIsColorMenuOpen(true)}
-              onMouseLeave={() => setIsColorMenuOpen(false)}
-            >
-              <button
-                className="w-full text-left px-4 py-2 hover:bg-gray-100 flex justify-between items-center"
-                // Click falls back to a random color if the user doesn't hover
-                onClick={(e) => { e.stopPropagation(); handleRecolor(getRandomColor()); }} 
+            {isColorMenuOpen && (
+              <div 
+                className="absolute left-full top-0 ml-1 bg-white rounded-lg shadow-xl py-2 px-2 w-32 ring-1 ring-gray-900 ring-opacity-5"
+                onMouseEnter={() => setIsColorMenuOpen(true)}
+                onMouseLeave={() => setIsColorMenuOpen(false)}
               >
-                Recolor
-                <span className="text-xs text-gray-400">►</span>
-              </button>
-              
-              {isColorMenuOpen && (
-                <div 
-                  className="absolute left-full top-0 ml-1 bg-white rounded-lg shadow-xl py-2 px-2 w-32 ring-1 ring-gray-900 ring-opacity-5"
-                  // Ensure the submenu does not auto-close when cursor is over it
-                  onMouseEnter={() => setIsColorMenuOpen(true)}
-                  onMouseLeave={() => setIsColorMenuOpen(false)}
-                >
-                  <div className="grid grid-cols-4 gap-2">
-                    {COLOR_PALETTE.map(color => (
-                      <button
-                        key={color}
-                        onClick={(e) => { e.stopPropagation(); handleRecolor(color); }}
-                        className="w-5 h-5 rounded-full border border-gray-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
-                        style={{ backgroundColor: color }}
-                        title={color}
-                      />
-                    ))}
-                  </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {COLOR_PALETTE.map(color => (
+                    <button
+                      key={color}
+                      onClick={(e) => { e.stopPropagation(); handleRecolor(color); }}
+                      className="w-5 h-5 rounded-full border border-gray-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
+                      style={{ backgroundColor: color }}
+                      title={color}
+                    />
+                  ))}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
+          </div>
 
-            {/* --- CHANGE SHAPE SUBMENU (ON HOVER) --- */}
-            <div 
-              className="relative"
-              onMouseEnter={() => setIsShapeMenuOpen(true)}
-              onMouseLeave={() => setIsShapeMenuOpen(false)}
+          {/* --- CHANGE SHAPE SUBMENU (ON HOVER) --- */}
+          <div 
+            className="relative"
+            onMouseEnter={() => setIsShapeMenuOpen(true)}
+            onMouseLeave={() => setIsShapeMenuOpen(false)}
+          >
+            <button
+              className="w-full text-left px-4 py-2 hover:bg-gray-100 flex justify-between items-center"
             >
-              <button
-                className="w-full text-left px-4 py-2 hover:bg-gray-100 flex justify-between items-center"
-              >
-                Change Shape
-                <span className="text-xs text-gray-400">►</span>
-              </button>
-              
-              {isShapeMenuOpen && (
+              Change Shape
+              <span className="text-xs text-gray-400">►</span>
+            </button>
+            
+            {isShapeMenuOpen && (
                 <div 
-                  className="absolute left-full top-0 ml-1 bg-white rounded-lg shadow-xl py-1 w-32 ring-1 ring-gray-900 ring-opacity-5"
+                  className="absolute top-0 bg-white rounded-lg shadow-xl py-1 w-32 ring-1 ring-gray-900 ring-opacity-5"
+                  style={{ left: 'calc(100% - 8px)' }}
                   onMouseEnter={() => setIsShapeMenuOpen(true)}
                   onMouseLeave={() => setIsShapeMenuOpen(false)}
                 >
-                  {SHAPES.map(shape => (
-                    <button
-                      key={shape}
-                      onClick={(e) => { e.stopPropagation(); handleChangeShape(shape as MindNode['shape']); }}
-                      className={`w-full text-left px-4 py-2 hover:bg-gray-100 capitalize ${node.shape === shape ? 'font-bold text-blue-600' : ''}`}
-                    >
-                      {shape}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                {SHAPES.map(shape => (
+                  <button
+                    key={shape}
+                    onClick={(e) => { e.stopPropagation(); handleChangeShape(shape as MindNode['shape']); }}
+                    className={`w-full text-left px-4 py-2 hover:bg-gray-100 capitalize ${node.shape === shape ? 'font-bold text-blue-600' : ''}`}
+                  >
+                    {shape}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        </foreignObject>
+        </div>,
+        document.body
       )}
-      {/* --- END CONTEXT MENU UI --- */}
+      {/* --- END CONTEXT MENU --- */}
       
       {isEditing ? (
         <foreignObject x="-45" y={foreignObjectY} width="90" height={foreignObjectHeight}>

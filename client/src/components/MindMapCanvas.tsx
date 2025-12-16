@@ -103,6 +103,7 @@ const MindMapCanvas: React.FC = () => {
     <svg
       ref={svgRef}
       className={`w-full h-full bg-gray-50 ${cursorClass}`}
+      onContextMenu={(e) => e.preventDefault()}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}

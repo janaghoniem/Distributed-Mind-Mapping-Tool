@@ -13,6 +13,7 @@ interface MindMapStore {
   historyIndex: number;
   viewState: ViewState;
   cursors: Map<string, Cursor>;
+  syncing: boolean;
   mapName: string;
   canvasRef: React.RefObject<SVGSVGElement> | null;
   
@@ -63,6 +64,7 @@ interface MindMapStore {
   // Map actions
   setMapName: (name: string) => void; 
   setCanvasRef: (ref: React.RefObject<SVGSVGElement | null>) => void;
+  setSyncing: (syncing: boolean) => void;
   
   // Layout
   autoLayoutNodes: () => void;
@@ -92,6 +94,7 @@ export const useMindMapStore = create<MindMapStore>((set, get) => ({
   historyIndex: -1,
   viewState: { zoom: 1, offset: { x: 0, y: 0 } },
   cursors: new Map(),
+  syncing: false,
   mapName: 'Untitled',
   canvasRef: null,
   
@@ -210,8 +213,8 @@ export const useMindMapStore = create<MindMapStore>((set, get) => ({
     
     set({ edges: [...state.edges, newEdge] });
     
-    // Emit to other clients
-    state.emitEdgeAdd?.(source, target);
+    // Emit to other clients - send full edge object so remote clients and server keep same id
+    state.emitEdgeAdd?.(newEdge);
     
     get().saveToHistory();
   },
@@ -317,6 +320,7 @@ export const useMindMapStore = create<MindMapStore>((set, get) => ({
   // Map/Canvas actions
   setMapName: (mapName: string) => set({ mapName }),
   setCanvasRef: (ref) => set({ canvasRef: ref as React.RefObject<SVGSVGElement> | null }),
+  setSyncing: (syncing: boolean) => set({ syncing }),
   
   // History management
   undo: () => {
