@@ -1107,33 +1107,25 @@
 
 // module.exports = EnhancedSocketHandler;
 // da akhro
-
-
-const conflictResolver = require('../services/conflictResolver');
-const vectorClockService = require('../services/vectorClock');
+// server/src/services/EnhancedSocketHandler.js
+// server/src/websocket/EnhancedSocketHandler.js
 const Node = require('../models/Node');
 const Edge = require('../models/Edge');
-const Operation = require('../models/Operation');
-const MapModel = require('../models/Map');
 const logger = require('../utils/logger');
+const conflictResolver = require('../services/conflictResolver');
 
 let io;
-let activeConnectionsMap = new Map(); // shared map for connections
-let activeCursorsMap = new Map();     // shared map for cursors per map
+let activeConnectionsMap = new Map();
 
 const DEFAULT_MAP_ID = 'default_map';
 
 class EnhancedSocketHandler {
 
-  // Inject Map instance from outside (singleton)
   static setActiveConnectionsMap(map) {
-    if (!(map instanceof Map)) {
-      throw new Error('Expected a Map instance');
-    }
+    if (!(map instanceof Map)) throw new Error('Expected a Map instance');
     activeConnectionsMap = map;
   }
 
-  // Setup WebSocket server
   static setupWebSocket(server) {
     const { Server } = require('socket.io');
 
@@ -1147,10 +1139,6 @@ class EnhancedSocketHandler {
       pingInterval: 25000
     });
 
-    activeConnectionsMap = new Map();
-    activeCursorsMap = new Map();
-    //this.ensureDefaultMap();
-
     io.on('connection', (socket) => {
       const userId = socket.handshake.query.userId || socket.id;
       logger.info(`✅ Client connected: ${socket.id} (User: ${userId})`);
@@ -1162,12 +1150,9 @@ class EnhancedSocketHandler {
         mapId: DEFAULT_MAP_ID
       });
 
-      // SYNC REQUEST
       socket.on('sync:request', async (data) => {
         try {
           const mapId = data?.mapId || DEFAULT_MAP_ID;
-          logger.info(`📥 Sync request from ${socket.id} for map: ${mapId}`);
-
           const nodes = await Node.find({ mapId, isDeleted: false }).lean();
           const edges = await Edge.find({ mapId, isDeleted: false }).lean();
 
@@ -1191,11 +1176,9 @@ class EnhancedSocketHandler {
         }
       });
 
-      // NODE/EDGE events with conflict resolution
       const ops = ['node:add', 'node:update', 'node:remove', 'node:move', 'edge:add', 'edge:remove'];
       ops.forEach(event => {
         socket.on(event, async (data) => {
-          logger.info(`📨 Received ${event} from ${socket.id}:`, JSON.stringify(data, null, 2));
           try {
             await EnhancedSocketHandler.handleEvent(socket, event, data);
           } catch (error) {
@@ -1205,56 +1188,8 @@ class EnhancedSocketHandler {
         });
       });
 
-      // CURSOR: handle per map
-      socket.on('cursor:update', ({ x, y }) => {
-        const mapId = socket.mapId || DEFAULT_MAP_ID;
-
-        if (!activeCursorsMap.has(mapId)) activeCursorsMap.set(mapId, {});
-
-        const cursors = activeCursorsMap.get(mapId);
-        cursors[socket.id] = { x, y, userId: activeConnectionsMap.get(socket.id)?.userId || socket.id };
-
-        // Broadcast updated cursors to everyone else in the same map
-        socket.to(`map:${mapId}`).emit('cursor:update', cursors);
-      });
-
-      // JOIN MAP
-      socket.on('join-map', ({ mapId }) => {
-        socket.join(`map:${mapId}`);
-        socket.mapId = mapId;
-
-        const conn = activeConnectionsMap.get(socket.id);
-        if (conn) conn.mapId = mapId;
-
-        logger.info(`📍 Client ${socket.id} joined map: ${mapId}`);
-        socket.emit('joined-map', { mapId });
-
-        // Send existing cursors to the newly joined user
-        if (activeCursorsMap.has(mapId)) {
-          socket.emit('cursor:update', activeCursorsMap.get(mapId));
-        }
-      });
-
-      // LEAVE MAP
-      socket.on('leave-map', ({ mapId }) => {
-        socket.leave(`map:${mapId}`);
-        logger.info(`👋 Client ${socket.id} left map: ${mapId}`);
-      });
-
-      // DISCONNECT
       socket.on('disconnect', () => {
-        logger.info(`❌ Client disconnected: ${socket.id} (User: ${userId})`);
-
         activeConnectionsMap.delete(socket.id);
-
-        const mapId = socket.mapId || DEFAULT_MAP_ID;
-        if (activeCursorsMap.has(mapId)) {
-          const cursors = activeCursorsMap.get(mapId);
-          delete cursors[socket.id];
-          socket.to(`map:${mapId}`).emit('cursor:update', cursors);
-        }
-
-        socket.broadcast.emit('user:left', { userId });
       });
     });
 
@@ -1262,463 +1197,153 @@ class EnhancedSocketHandler {
     return io;
   }
 
-  // Handle all events with conflict resolution
   static async handleEvent(socket, event, data) {
     const mapId = data.mapId || DEFAULT_MAP_ID;
-    let originalHandler;
+    const userId = data.userId || socket.id;
 
     switch (event) {
-      case 'node:add':
-        originalHandler = async (op) => {
-          logger.info(`➕ Adding node: ${op.node?.id}`);
-          const newNode = new Node({
-            nodeId: op.node.id,
-            mapId,
-            content: op.node.label || '',
-            label: op.node.label || '',
-            position: op.node.position,
-            style: { color: op.node.color, shape: op.node.shape || 'circle' },
-            vectorClock: op.vectorClock || {},
-            isDeleted: false
-          });
-          await newNode.save();
-          logger.info(`✅ Node added: ${op.node.id}`);
-          socket.broadcast.emit('node:add', { node: op.node, userId: op.userId });
+
+      case 'node:add': {
+        const nodeId = data.node?.id;
+        if (!nodeId) return;
+
+        const op = {
+          type: 'NODE_CREATE',
+          node: data.node,
+          nodeId,
+          userId
         };
-        break;
 
-      case 'node:update':
-        originalHandler = async (op) => {
-          logger.info(`🔄 Processing node:update for nodeId: ${op.nodeId}`);
+        conflictResolver.applyOperation(mapId, op);
 
-          const updates = {};
-
-          // Handle label (store in both content and label fields)
-          if (op.updates?.label !== undefined) {
-            updates.content = op.updates.label;
-            updates.label = op.updates.label;
-            logger.info(`  📝 Updating label to: ${op.updates.label}`);
-          }
-
-          if (op.updates?.color !== undefined) {
-            updates['style.color'] = op.updates.color;
-            logger.info(`  🎨 Updating color to: ${op.updates.color}`);
-          }
-
-          if (op.updates?.shape !== undefined) {
-            updates['style.shape'] = op.updates.shape;
-            logger.info(`  🔷 Updating shape to: ${op.updates.shape}`);
-          }
-
-          // Update vector clock
-          if (op.vectorClock) {
-            updates.vectorClock = op.vectorClock;
-            logger.info(`  🕐 Updating vectorClock:`, op.vectorClock);
-          }
-
-          updates.updatedAt = new Date();
-
-          logger.info(`📝 Executing update for node ${op.nodeId}:`, updates);
-
-          const result = await Node.updateOne(
-            { nodeId: op.nodeId, mapId: op.mapId || mapId },
-            { $set: updates, $inc: { version: 1 } }
-          );
-
-          logger.info(`✅ Update result:`, { matched: result.matchedCount, modified: result.modifiedCount });
-          // ⬇️⬇️⬇️ PASTE THE VERIFICATION CODE RIGHT HERE ⬇️⬇️⬇️
-          if (result.matchedCount > 0) {
-            const updatedNode = await Node.findOne({ nodeId: op.nodeId }).lean();
-            logger.info(`🔍 DATABASE VERIFICATION SUCCESS:`);
-            logger.info(`  Node ID: ${updatedNode.nodeId}`);
-            logger.info(`  Label: ${updatedNode.label}`);
-            logger.info(`  VectorClock:`, updatedNode.vectorClock);
-            logger.info(`  Version: ${updatedNode.version}`);
-          } else {
-            logger.error(`❌ DATABASE VERIFICATION FAILED: Node ${op.nodeId} not found!`);
-          }
-          // ⬆️⬆️⬆️ END OF VERIFICATION CODE ⬆️⬆️⬆️
-
-          if (result.matchedCount === 0) {
-            logger.warn(`⚠️ Node not found: ${op.nodeId}`);
-          }
-
-          // Broadcast to other clients
-          socket.broadcast.emit('node:update', {
-            nodeId: op.nodeId,
-            updates: op.updates,
-            userId: op.userId
-          });
-        };
-        break;
-
-      case 'node:remove':
-        originalHandler = async (op) => {
-          logger.info(`🗑️ Removing node: ${op.nodeId}`);
-          await Node.updateOne(
-            { nodeId: op.nodeId, mapId },
-            { $set: { isDeleted: true, updatedAt: new Date() } }
-          );
-          socket.broadcast.emit('node:remove', { nodeId: op.nodeId, userId: op.userId });
-        };
-        break;
-
-      case 'node:move':
-        originalHandler = async (op) => {
-          logger.info(`📍 Moving node: ${op.nodeId} to`, op.position);
-          await Node.updateOne(
-            { nodeId: op.nodeId, mapId },
-            { $set: { position: op.position, updatedAt: new Date() } }
-          );
-          socket.broadcast.emit('node:move', { nodeId: op.nodeId, position: op.position, userId: op.userId });
-        };
-        break;
-
-      case 'edge:add':
-        originalHandler = async (op) => {
-          logger.info(`🔗 Adding edge: ${op.edge?.id}`);
-          const newEdge = new Edge({
-            edgeId: op.edge.id,
-            mapId,
-            from: op.edge.source,
-            to: op.edge.target,
-            isDeleted: false
-          });
-          await newEdge.save();
-          socket.broadcast.emit('edge:add', { edge: op.edge, userId: op.userId });
-        };
-        break;
-
-      case 'edge:remove':
-        originalHandler = async (op) => {
-          logger.info(`🗑️ Removing edge: ${op.edgeId}`);
-          await Edge.updateOne(
-            { edgeId: op.edgeId, mapId },
-            { $set: { isDeleted: true, updatedAt: new Date() } }
-          );
-          socket.broadcast.emit('edge:remove', { edgeId: op.edgeId, userId: op.userId });
-        };
-        break;
-    }
-
-    await EnhancedSocketHandler.handleWithConflictResolution(socket, {
-      ...data,
-      type: event.toUpperCase().replace(':', '_')
-    }, originalHandler);
-  }
-
-  // Conflict resolution core
-  static async handleWithConflictResolution(socket, operation, originalHandler) {
-    try {
-      const mapId = operation.mapId || DEFAULT_MAP_ID;
-      const enhancedOp = {
-        ...operation,
-        mapId,
-        timestamp: operation.timestamp || Date.now(),
-        vectorClock: operation.vectorClock || operation.vc || {},
-        userId: operation.userId || socket.id,
-        id: operation.id || `op_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
-      };
-
-      logger.info(`🔍 Processing operation type: ${enhancedOp.type}, vectorClock:`, enhancedOp.vectorClock);
-      logger.info(`🆔 Operation ID: ${enhancedOp.id}`);
-
-      // 🔧 FIX: Log operation FIRST as 'pending' so other concurrent ops can find it
-      logger.info(`📝 Logging operation as 'pending'...`);
-      await this._logOperation(enhancedOp, 'pending');
-      logger.info(`✅ Operation logged successfully`);
-
-      logger.info(`🔍 Now checking for pending operations...`);
-      const pendingOps = await this._getPendingOperations(mapId, enhancedOp);
-
-      if (pendingOps.length > 0) {
-        logger.info(`🔀 Concurrent operations detected: ${pendingOps.length + 1} total`);
-        const mergeResult = await conflictResolver.mergeConcurrentOperations(
-          mapId,
-          [...pendingOps, enhancedOp],
-          { strategy: 'crdt_auto', currentState: await this._getCurrentState(mapId) }
+        await Node.updateOne(
+          { nodeId, mapId },
+          {
+            $set: {
+              label: data.node.label || '',
+              content: data.node.label || '',
+              position: data.node.position,
+              style: {
+                color: data.node.color || '#3b82f6',
+                shape: data.node.shape || 'circle'
+              },
+              isDeleted: false,
+              vectorClock: Object.fromEntries(data.vectorClock || []),
+              updatedAt: new Date()
+            },
+            $setOnInsert: {
+              version: 0,
+              createdAt: new Date()
+            }
+          },
+          { upsert: true }
         );
 
-        if (!mergeResult.success) {
-          socket.emit('operation:error', { operationId: enhancedOp.id, error: mergeResult.error });
-          await this._updateOperationStatus(enhancedOp.id, 'failed');
-          return;
-        }
-
-        if (mergeResult.conflicts.length > 0) {
-          logger.info(`⚠️ Conflicts found: ${mergeResult.conflicts.length}`);
-          socket.emit('operation:conflicts', {
-            operationId: enhancedOp.id,
-            conflicts: mergeResult.conflicts.map(c => ({ type: c.reason, resolution: c.resolution.strategy }))
-          });
-        }
-
-        for (const resolved of mergeResult.resolved) {
-          if (resolved.operation) {
-            logger.info(`🔧 Applying resolved operation`);
-            await originalHandler(resolved.operation);
-          }
-        }
-
-        this._broadcastMergedState(socket, mapId, mergeResult.finalState);
-
-        // Update all involved operations to 'applied'
-        await this._updateOperationStatus(enhancedOp.id, 'applied');
-        for (const op of pendingOps) {
-          await this._updateOperationStatus(op.operationId, 'applied');
-        }
-      } else {
-        // NO CONCURRENT OPERATIONS - just execute the handler
-        logger.info(`✅ No conflicts detected, executing handler directly`);
-        await originalHandler(enhancedOp);
-
-        // Emit success to client
-        socket.emit('operation:success', {
-          operationId: enhancedOp.id,
-          type: enhancedOp.type
-        });
-        logger.info(`✅ Operation completed successfully`);
-
-        // Update status to 'applied'
-        await this._updateOperationStatus(enhancedOp.id, 'applied');
+        socket.broadcast.emit('node:add', { node: data.node, userId });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_ADD' });
+        break;
       }
 
-    } catch (error) {
-      logger.error('❌ Enhanced handler error:', error);
-      socket.emit('operation:error', { operationId: operation.id, error: error.message });
-      if (operation.id) {
-        await this._updateOperationStatus(operation.id, 'failed');
+      case 'node:update': {
+        const nodeId = data.nodeId;
+        if (!nodeId) return;
+
+        const op = {
+          type: 'NODE_UPDATE',
+          nodeId,
+          updates: data.updates,
+          userId
+        };
+
+        conflictResolver.applyOperation(mapId, op);
+
+        const updates = {};
+        if (data.updates?.label !== undefined) updates.label = updates.content = data.updates.label;
+        if (data.updates?.color !== undefined) updates['style.color'] = data.updates.color;
+        if (data.updates?.shape !== undefined) updates['style.shape'] = data.updates.shape;
+
+        // ✅ FIX: always persist vectorClock from conflict resolver
+        const latestVectorClock = conflictResolver.getVectorClock(mapId, nodeId);
+        if (latestVectorClock) updates.vectorClock = latestVectorClock;
+
+        updates.updatedAt = new Date();
+
+        // ✅ FIX: upsert ensures true concurrent updates always persist
+        await Node.updateOne({ nodeId, mapId }, { $set: updates, $inc: { version: 1 } }, { upsert: true });
+
+        socket.broadcast.emit('node:update', { nodeId, updates: data.updates, userId });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_UPDATE' });
+        break;
+      }
+
+      case 'node:remove': {
+        const nodeId = data.nodeId;
+        if (!nodeId) return;
+
+        const op = { type: 'NODE_DELETE', nodeId, userId };
+        conflictResolver.applyOperation(mapId, op);
+
+        await Node.updateOne({ nodeId, mapId }, { $set: { isDeleted: true, updatedAt: new Date() } });
+
+        socket.broadcast.emit('node:remove', { nodeId });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_REMOVE' });
+        break;
+      }
+
+      case 'node:move': {
+        const nodeId = data.nodeId;
+        if (!nodeId) return;
+
+        const op = { type: 'NODE_MOVE', nodeId, position: data.position, userId };
+        conflictResolver.applyOperation(mapId, op);
+
+        await Node.updateOne({ nodeId, mapId }, { $set: { position: data.position, updatedAt: new Date() } });
+
+        socket.broadcast.emit('node:move', { nodeId, position: data.position });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_MOVE' });
+        break;
+      }
+
+      case 'edge:add': {
+        const edgeId = data.edge?.id;
+        if (!edgeId) return;
+
+        const op = { type: 'EDGE_CREATE', edge: data.edge, edgeId, userId };
+        conflictResolver.applyOperation(mapId, op);
+
+        await Edge.updateOne(
+          { edgeId, mapId },
+          {
+            $set: {
+              from: data.edge.source,
+              to: data.edge.target,
+              isDeleted: false,
+              updatedAt: new Date()
+            }
+          },
+          { upsert: true }
+        );
+
+        socket.broadcast.emit('edge:add', { edge: data.edge });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'EDGE_ADD' });
+        break;
+      }
+
+      case 'edge:remove': {
+        const edgeId = data.edgeId;
+        if (!edgeId) return;
+
+        const op = { type: 'EDGE_DELETE', edgeId, userId };
+        conflictResolver.applyOperation(mapId, op);
+
+        await Edge.updateOne({ edgeId, mapId }, { $set: { isDeleted: true, updatedAt: new Date() } });
+
+        socket.broadcast.emit('edge:remove', { edgeId });
+        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'EDGE_REMOVE' });
+        break;
       }
     }
   }
-
-  // Get pending ops
-  static async _getPendingOperations(mapId, currentOp) {
-    try {
-      const fiveSecondsAgo = Date.now() - 5000;
-
-      logger.info(`🔍 Checking for pending operations:`);
-      logger.info(`  MapID: ${mapId}`);
-      logger.info(`  Current op ID: ${currentOp.id}`);
-      logger.info(`  Current op VC: ${JSON.stringify(currentOp.vectorClock)}`);
-      logger.info(`  Searching from: ${new Date(fiveSecondsAgo).toISOString()}`);
-
-      // 🔥 FIX 1 — The missing database query
-      const recentOps = await OperationModel.find({
-        mapId,
-        status: { $in: ['pending', 'logged'] },
-        operationId: { $ne: currentOp.id }, // avoid comparing to itself
-        createdAt: { $gte: new Date(fiveSecondsAgo) }
-      });
-
-      logger.info(`  Found ${recentOps.length} recent ops`);
-
-      // 🔥 FIX 2 — Now we can filter correctly
-      const concurrent = recentOps
-        .filter(op => {
-          logger.info(`  📊 Comparing with op ${op.operationId}:`);
-
-          const opVectorClock =
-            op.vectorClock instanceof Map
-              ? vectorClockService.toObject(op.vectorClock)
-              : op.vectorClock;
-
-          const currentVectorClock = currentOp.vectorClock;
-
-          logger.info(`    Original Op VC:`, opVectorClock);
-          logger.info(`    Original Current VC:`, currentVectorClock);
-
-          const vc1 = vectorClockService.fromObject(opVectorClock);
-          const vc2 = vectorClockService.fromObject(currentVectorClock);
-
-          logger.info(
-            `    Converted VC1 (entries):`,
-            Array.from(vc1.entries())
-          );
-          logger.info(
-            `    Converted VC2 (entries):`,
-            Array.from(vc2.entries())
-          );
-
-          const comp = vectorClockService.compare(vc1, vc2);
-          logger.info(`    ⚡ Comparison result: "${comp}"`);
-
-          const isConcurrent = comp === 'concurrent';
-          logger.info(
-            `    ${isConcurrent ? '✅ IS CONCURRENT' : '❌ NOT CONCURRENT'}`
-          );
-
-          return isConcurrent;
-        })
-        .map(op => {
-          const vectorClock =
-            op.vectorClock instanceof Map
-              ? vectorClockService.toObject(op.vectorClock)
-              : op.vectorClock;
-
-          return {
-            ...op.toObject(),
-            vectorClock,
-            userId: op.userId
-          };
-        });
-
-      logger.info(`  🎯 Total concurrent ops found: ${concurrent.length}`);
-      if (concurrent.length > 0) {
-        logger.info(`  🔥 CONCURRENT OPERATIONS DETECTED!`);
-      }
-
-      return concurrent;
-    } catch (err) {
-      logger.error('❌ Error getting pending operations:', err);
-      logger.error('Stack trace:', err.stack);
-      return [];
-    }
-  }
-
-
-  // Get current state
-  static async _getCurrentState(mapId) {
-    try {
-      const nodes = await Node.find({ mapId, isDeleted: false }).lean();
-      const edges = await Edge.find({ mapId, isDeleted: false }).lean();
-      const state = { nodes: {}, edges: {} };
-      nodes.forEach(n => state.nodes[n.nodeId] = {
-        id: n.nodeId,
-        label: n.label || n.content,
-        position: n.position,
-        color: n.style?.color,
-        shape: n.style?.shape,
-        vectorClock: n.vectorClock || {}
-      });
-      edges.forEach(e => state.edges[e.edgeId] = {
-        id: e.edgeId,
-        source: e.from,
-        target: e.to,
-        isDeleted: false
-      });
-      return state;
-    } catch (err) {
-      logger.error('Error getting current state:', err);
-      return { nodes: {}, edges: {} };
-    }
-  }
-
-  // Broadcast merged state
-  static _broadcastMergedState(socket, mapId, state) {
-    const broadcast = {
-      type: 'state:merged',
-      mapId,
-      nodes: Object.values(state.nodes).filter(n => !n.isDeleted),
-      edges: Object.values(state.edges).filter(e => !e.isDeleted),
-      timestamp: Date.now()
-    };
-    logger.info(`📡 Broadcasting merged state to clients`);
-    socket.emit('state:merged', broadcast);
-    socket.broadcast.emit('state:merged', broadcast);
-  }
-
-  // Log operation
-  static async _logOperation(op, status = 'applied') {
-    try {
-      logger.info(`📝 _logOperation called with ID: ${op.id}, status: ${status}`);
-
-      if (!op.id) {
-        logger.error(`❌ Operation ID is missing! Op:`, op);
-        throw new Error('Operation ID is required');
-      }
-
-      const serverSeq = await Operation.countDocuments({ mapId: op.mapId }) + 1;
-
-      // Handle vector clock conversion safely
-      let vectorClockValue;
-      try {
-        vectorClockValue = vectorClockService.fromObject(op.vectorClock);
-        logger.info(`🕐 Vector clock converted:`, vectorClockValue);
-      } catch (vcErr) {
-        logger.warn(`⚠️ Vector clock conversion failed, using raw value:`, vcErr.message);
-        vectorClockValue = op.vectorClock || {};
-      }
-
-      // Create operation document
-      const opData = {
-        operationId: op.id,
-        mapId: op.mapId,
-        type: op.type,
-        payload: op,
-        vectorClock: vectorClockValue,
-        timestamp: new Date(op.timestamp),
-        userId: op.userId,
-        clientSequence: op.clientSequence || 0,
-        serverSequence: serverSeq,
-        status: status
-      };
-
-      logger.info(`💾 Creating operation document:`, {
-        operationId: opData.operationId,
-        type: opData.type,
-        status: opData.status,
-        timestamp: opData.timestamp
-      });
-
-      const opLog = new Operation(opData);
-
-      // Save with error handling
-      const savedOp = await opLog.save();
-      logger.info(`✅ Mongoose save returned:`, {
-        id: savedOp._id,
-        operationId: savedOp.operationId,
-        status: savedOp.status
-      });
-
-      // Verify it was saved
-      const saved = await Operation.findOne({ operationId: op.id }).lean();
-      if (saved) {
-        logger.info(`✅ Operation verified in DB: ${saved.operationId}, status: ${saved.status}`);
-      } else {
-        logger.error(`❌ Operation NOT FOUND after save! operationId: ${op.id}`);
-        throw new Error('Operation save verification failed');
-      }
-
-    } catch (err) {
-      logger.error('❌ Error logging operation:', err.message);
-      logger.error('Stack:', err.stack);
-      throw err; // Re-throw to catch it in the caller
-    }
-  }
-
-  // Update operation status
-  static async _updateOperationStatus(operationId, status) {
-    try {
-      await Operation.updateOne(
-        { operationId },
-        { $set: { status, updatedAt: new Date() } }
-      );
-      logger.info(`📝 Operation ${operationId} status updated to: ${status}`);
-    } catch (err) {
-      logger.error('Error updating operation status:', err);
-    }
-  }
-
-  // Ensure default map
-  static async ensureDefaultMap() {
-    try {
-      const exists = await MapModel.findOne({ mapId: DEFAULT_MAP_ID });
-      if (!exists) {
-        await new MapModel({
-          mapId: DEFAULT_MAP_ID,
-          title: 'Default Map',
-          description: 'Auto-created',
-          ownerId: 'system',
-          isDeleted: false
-        }).save();
-        logger.info('✅ Created default map');
-      }
-    } catch (err) {
-      logger.error('❌ Error creating default map:', err.message);
-    }
-  }
-
 }
 
 module.exports = EnhancedSocketHandler;

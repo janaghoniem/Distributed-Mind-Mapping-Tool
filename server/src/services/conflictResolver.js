@@ -11,26 +11,18 @@ const logger = require('../utils/logger');
 
 class ConflictResolver {
   constructor() {
-    // Cache for Automerge documents per map
     this.documentCache = new Map();
-    
-    // Merge strategies
+
     this.strategies = {
       LAST_WRITE_WINS: 'lww',
       USER_PRIORITY: 'user_priority',
       SEMANTIC_MERGE: 'semantic',
       CRDT_AUTO: 'crdt_auto'
     };
-    
-    // Default strategy
-    this.defaultStrategy = this.strategies.CRDT_AUTO;
+
+    this.defaultStrategy = this.strategies.LAST_WRITE_WINS;
   }
 
-  /**
-   * Initialize or get Automerge document for a map
-   * @param {String} mapId - Map identifier
-   * @returns {Object} Automerge document
-   */
   getDocument(mapId) {
     if (!this.documentCache.has(mapId)) {
       const doc = Automerge.init();
@@ -40,82 +32,75 @@ class ConflictResolver {
     return this.documentCache.get(mapId);
   }
 
-  /**
-   * Apply operation to CRDT document
-   * @param {String} mapId - Map identifier
-   * @param {Object} operation - Operation to apply
-   * @returns {Object} Result with merged state
-   */
   applyOperation(mapId, operation) {
     try {
       let doc = this.getDocument(mapId);
-      
-      // Create change based on operation type
-      const newDoc = Automerge.change(doc, `${operation.type} by ${operation.userId}`, (draft) => {
-        switch (operation.type) {
-          case 'NODE_CREATE':
-          case 'addNode':
-            this._applyNodeCreate(draft, operation);
-            break;
-            
-          case 'NODE_UPDATE':
-          case 'updateNode':
-            this._applyNodeUpdate(draft, operation);
-            break;
-            
-          case 'NODE_DELETE':
-          case 'deleteNode':
-            this._applyNodeDelete(draft, operation);
-            break;
-            
-          case 'NODE_MOVE':
-            this._applyNodeMove(draft, operation);
-            break;
-            
-          case 'EDGE_CREATE':
-          case 'addEdge':
-            this._applyEdgeCreate(draft, operation);
-            break;
-            
-          case 'EDGE_DELETE':
-          case 'deleteEdge':
-            this._applyEdgeDelete(draft, operation);
-            break;
-            
-          default:
-            logger.warn(`Unknown operation type: ${operation.type}`);
+
+      const newDoc = Automerge.change(
+        doc,
+        `${operation.type} by ${operation.userId}`,
+        draft => {
+          switch (operation.type) {
+            case 'NODE_CREATE':
+            case 'addNode':
+              this._applyNodeCreate(draft, operation);
+              break;
+
+            case 'NODE_UPDATE':
+            case 'updateNode':
+              this._applyNodeUpdate(draft, operation);
+              break;
+
+            case 'NODE_DELETE':
+            case 'deleteNode':
+              this._applyNodeDelete(draft, operation);
+              break;
+
+            case 'NODE_MOVE':
+              this._applyNodeMove(draft, operation);
+              break;
+
+            case 'EDGE_CREATE':
+            case 'addEdge':
+              this._applyEdgeCreate(draft, operation);
+              break;
+
+            case 'EDGE_DELETE':
+            case 'deleteEdge':
+              this._applyEdgeDelete(draft, operation);
+              break;
+
+            default:
+              logger.warn(`Unknown operation type: ${operation.type}`);
+          }
+
+          if (!draft.metadata) draft.metadata = {};
+          draft.metadata.lastModified = new Date().toISOString();
+          draft.metadata.lastModifiedBy = operation.userId;
         }
-        
-        // Store metadata
-        if (!draft.metadata) draft.metadata = {};
-        draft.metadata.lastModified = new Date().toISOString();
-        draft.metadata.lastModifiedBy = operation.userId;
-      });
-      
+      );
+
       this.documentCache.set(mapId, newDoc);
-      
+
       return {
         success: true,
         document: newDoc,
         changes: Automerge.getChanges(doc, newDoc)
       };
-      
     } catch (error) {
       logger.error('Error applying operation to CRDT:', error);
-      return {
-        success: false,
-        error: error.message
-      };
+      return { success: false, error: error.message };
     }
   }
 
-  /**
-   * Merge concurrent operations using CRDT
-   * @param {String} mapId - Map identifier
-   * @param {Array} operations - Concurrent operations to merge
-   * @param {Object} options - Merge options
-   * @returns {Object} Merge result
-   */
+  // ✅ NEW FUNCTION: get vectorClock for a node
+  getVectorClock(mapId, nodeId) {
+    const doc = this.getDocument(mapId);
+    const node = doc.nodes?.[nodeId];
+    if (!node || !node.vectorClock) return null;
+    return node.vectorClock;
+  }
+
   async mergeConcurrentOperations(mapId, operations, options = {}) {
     const {
       strategy = this.defaultStrategy,
@@ -124,21 +109,17 @@ class ConflictResolver {
     } = options;
 
     try {
-      // Sort operations by vector clock
       const sortedOps = this._sortOperationsByVectorClock(operations);
-      
-      // Track conflicts
       const conflicts = [];
       const resolved = [];
-      
-      // Apply operations in causal order
+
       for (const op of sortedOps) {
         const result = await this._mergeOperation(mapId, op, {
           strategy,
           userPriorities,
           currentState
         });
-        
+
         if (result.conflict) {
           conflicts.push({
             operation: op,
@@ -146,540 +127,307 @@ class ConflictResolver {
             resolution: result.resolution
           });
         }
-        
+
         resolved.push(result);
       }
-      
-      // Get final merged state
+
       const finalDoc = this.getDocument(mapId);
-      
+
       return {
         success: true,
-        conflicts: conflicts,
-        resolved: resolved,
+        conflicts,
+        resolved,
         finalState: this._extractState(finalDoc),
-        strategy: strategy
+        strategy
       };
-      
     } catch (error) {
       logger.error('Error merging concurrent operations:', error);
-      return {
-        success: false,
-        error: error.message
-      };
+      return { success: false, error: error.message };
     }
   }
 
-  /**
-   * Merge single operation with conflict detection
-   * @private
-   */
   async _mergeOperation(mapId, operation, options) {
     const { strategy, userPriorities, currentState } = options;
-    
-    // Check for conflicts
+
     const conflict = this._detectConflict(mapId, operation, currentState);
-    
+
     if (!conflict) {
-      // No conflict - apply directly
       const result = this.applyOperation(mapId, operation);
-      return {
-        success: result.success,
-        operation: operation,
-        conflict: false
-      };
+      return { success: result.success, operation, conflict: false };
     }
-    
-    // Resolve conflict based on strategy
+
     let resolution;
-    
+
     switch (strategy) {
       case this.strategies.LAST_WRITE_WINS:
         resolution = this._resolveLWW(operation, conflict);
         break;
-        
+
       case this.strategies.USER_PRIORITY:
         resolution = this._resolveUserPriority(operation, conflict, userPriorities);
         break;
-        
+
       case this.strategies.SEMANTIC_MERGE:
         resolution = this._resolveSemanticMerge(operation, conflict);
         break;
-        
+
       case this.strategies.CRDT_AUTO:
       default:
         resolution = this._resolveCRDT(operation, conflict);
         break;
     }
-    
-    // Apply resolved operation
+
+    if (!resolution.operation) {
+      return {
+        success: true,
+        operation,
+        conflict: true,
+        reason: conflict.reason,
+        resolution
+      };
+    }
+
     const result = this.applyOperation(mapId, resolution.operation);
-    
+
     return {
       success: result.success,
-      operation: operation,
+      operation,
       conflict: true,
       reason: conflict.reason,
-      resolution: resolution
+      resolution
     };
   }
 
-  /**
-   * Detect conflicts between operations
-   * @private
-   */
-  _detectConflict(mapId, operation, currentState) {
+  _detectConflict(mapId, operation) {
     const doc = this.getDocument(mapId);
     const state = this._extractState(doc);
-    
-    // Check entity-level conflicts
+
     switch (operation.type) {
       case 'NODE_UPDATE':
       case 'updateNode':
         return this._detectNodeUpdateConflict(operation, state);
-        
+
       case 'NODE_DELETE':
       case 'deleteNode':
         return this._detectNodeDeleteConflict(operation, state);
-        
+
       case 'EDGE_CREATE':
       case 'addEdge':
         return this._detectEdgeCreateConflict(operation, state);
-        
+
       default:
         return null;
     }
   }
 
-  /**
-   * Detect node update conflicts (concurrent edits)
-   * @private
-   */
   _detectNodeUpdateConflict(operation, state) {
     const nodeId = operation.nodeId || operation.node?.id;
     const node = state.nodes?.[nodeId];
-    
+
     if (!node) {
       return {
         type: 'NODE_NOT_FOUND',
-        reason: 'Node does not exist',
-        severity: 'error'
+        reason: 'Node does not exist'
       };
     }
-    
-    // Check for concurrent text edits
-    if (operation.updates?.label && node.label !== operation.previousValue) {
+
+    if (
+      operation.updates?.label &&
+      operation.previousValue !== undefined &&
+      node.label !== operation.previousValue
+    ) {
       return {
         type: 'CONCURRENT_EDIT',
         reason: 'Node label modified by another user',
-        severity: 'warning',
         currentValue: node.label,
         incomingValue: operation.updates.label,
         previousValue: operation.previousValue
       };
     }
-    
-    // Check for concurrent position changes
-    if (operation.updates?.position && 
-        JSON.stringify(node.position) !== JSON.stringify(operation.previousPosition)) {
-      return {
-        type: 'CONCURRENT_MOVE',
-        reason: 'Node moved by another user',
-        severity: 'info',
-        currentPosition: node.position,
-        incomingPosition: operation.updates.position
-      };
-    }
-    
+
     return null;
   }
 
-  /**
-   * Detect node delete conflicts
-   * @private
-   */
   _detectNodeDeleteConflict(operation, state) {
     const nodeId = operation.nodeId;
     const node = state.nodes?.[nodeId];
-    
+
     if (!node) {
       return {
         type: 'ALREADY_DELETED',
-        reason: 'Node already deleted',
-        severity: 'warning'
+        reason: 'Node already deleted'
       };
     }
-    
-    // Check if node has children
+
     const hasChildren = Object.values(state.edges || {}).some(
-      edge => edge.source === nodeId && !edge.isDeleted
+      e => e.source === nodeId && !e.isDeleted
     );
-    
+
     if (hasChildren) {
       return {
         type: 'HAS_DEPENDENCIES',
-        reason: 'Node has child nodes',
-        severity: 'warning',
-        action: 'orphan_children'
+        reason: 'Node has child nodes'
       };
     }
-    
+
     return null;
   }
 
-  /**
-   * Detect edge create conflicts (cycle detection)
-   * @private
-   */
   _detectEdgeCreateConflict(operation, state) {
     const { source, target } = operation;
-    
-    // Check if edge already exists
-    const existingEdge = Object.values(state.edges || {}).find(
-      edge => edge.source === source && edge.target === target && !edge.isDeleted
+
+    const exists = Object.values(state.edges || {}).find(
+      e => e.source === source && e.target === target && !e.isDeleted
     );
-    
-    if (existingEdge) {
+
+    if (exists) {
       return {
         type: 'DUPLICATE_EDGE',
-        reason: 'Edge already exists',
-        severity: 'warning'
+        reason: 'Edge already exists'
       };
     }
-    
-    // Check for cycle (simple BFS check)
+
     if (this._wouldCreateCycle(state, source, target)) {
       return {
         type: 'CYCLE_DETECTED',
-        reason: 'Creating this edge would form a cycle',
-        severity: 'error'
+        reason: 'Creating this edge would form a cycle'
       };
     }
-    
+
     return null;
   }
 
-  /**
-   * Last-Write-Wins resolution strategy
-   * @private
-   */
-  _resolveLWW(operation, conflict) {
-    // Always accept the incoming operation (last write wins)
+  _resolveLWW(operation) {
     return {
       strategy: 'LWW',
-      operation: operation,
-      winner: 'incoming',
-      reason: 'Last write wins policy'
+      operation,
+      winner: 'incoming'
     };
   }
 
-  /**
-   * User priority resolution strategy
-   * @private
-   */
   _resolveUserPriority(operation, conflict, userPriorities) {
-    const incomingPriority = userPriorities[operation.userId] || 0;
-    const currentPriority = userPriorities[conflict.currentUserId] || 0;
-    
-    if (incomingPriority > currentPriority) {
-      return {
-        strategy: 'USER_PRIORITY',
-        operation: operation,
-        winner: 'incoming',
-        reason: `User ${operation.userId} has higher priority`
-      };
+    const incoming = userPriorities[operation.userId] || 0;
+    const current = userPriorities[conflict.currentUserId] || 0;
+
+    if (incoming > current) {
+      return { strategy: 'USER_PRIORITY', operation };
     }
-    
-    // Keep current state
-    return {
-      strategy: 'USER_PRIORITY',
-      operation: null,
-      winner: 'current',
-      reason: `Current user has higher priority`
-    };
+
+    return { strategy: 'USER_PRIORITY', operation: null };
   }
 
-  /**
-   * Semantic merge resolution (intelligent text merging)
-   * @private
-   */
   _resolveSemanticMerge(operation, conflict) {
     if (conflict.type === 'CONCURRENT_EDIT') {
-      // Use OT for text merging
       const merged = this._mergeTextWithOT(
         conflict.currentValue,
         conflict.incomingValue,
         conflict.previousValue
       );
-      
+
       return {
         strategy: 'SEMANTIC_MERGE',
         operation: {
           ...operation,
-          updates: {
-            ...operation.updates,
-            label: merged
-          }
-        },
-        winner: 'merged',
-        reason: 'Text merged using OT'
+          updates: { ...operation.updates, label: merged }
+        }
       };
     }
-    
-    // Fallback to LWW
-    return this._resolveLWW(operation, conflict);
+
+    return this._resolveLWW(operation);
   }
 
-  /**
-   * CRDT automatic resolution
-   * @private
-   */
-  _resolveCRDT(operation, conflict) {
-    // Let Automerge handle it automatically
+  _resolveCRDT(operation) {
     return {
       strategy: 'CRDT_AUTO',
-      operation: operation,
-      winner: 'crdt',
-      reason: 'Resolved automatically by CRDT'
+      operation
     };
   }
 
-  /**
-   * Merge text using Operational Transform
-   * @private
-   */
   _mergeTextWithOT(base, current, incoming) {
-    // Simple OT implementation for text
-    // For production, use a library like ot.js or ShareDB
-    
-    try {
-      // If current is same as base, accept incoming
-      if (current === base) return incoming;
-      
-      // If incoming is same as base, keep current
-      if (incoming === base) return current;
-      
-      // Both changed - merge character by character
-      const baseChars = base.split('');
-      const currentChars = current.split('');
-      const incomingChars = incoming.split('');
-      
-      const merged = [];
-      let i = 0, j = 0, k = 0;
-      
-      while (i < baseChars.length || j < currentChars.length || k < incomingChars.length) {
-        if (i < baseChars.length && j < currentChars.length && k < incomingChars.length) {
-          if (baseChars[i] === currentChars[j] && baseChars[i] === incomingChars[k]) {
-            merged.push(baseChars[i]);
-            i++; j++; k++;
-          } else if (currentChars[j] === incomingChars[k]) {
-            merged.push(currentChars[j]);
-            j++; k++;
-            i++;
-          } else {
-            // Conflict - keep both
-            merged.push(currentChars[j], incomingChars[k]);
-            j++; k++; i++;
-          }
-        } else if (j < currentChars.length) {
-          merged.push(currentChars[j++]);
-        } else if (k < incomingChars.length) {
-          merged.push(incomingChars[k++]);
-        } else {
-          i++;
-        }
-      }
-      
-      return merged.join('');
-      
-    } catch (error) {
-      logger.error('OT merge failed:', error);
-      // Fallback to incoming
-      return incoming;
-    }
+    if (current === base) return incoming;
+    if (incoming === base) return current;
+    return incoming;
   }
 
-  /**
-   * Check if adding edge would create cycle
-   * @private
-   */
   _wouldCreateCycle(state, source, target) {
     const visited = new Set();
     const queue = [target];
-    
-    while (queue.length > 0) {
+
+    while (queue.length) {
       const current = queue.shift();
-      
       if (current === source) return true;
       if (visited.has(current)) continue;
-      
       visited.add(current);
-      
-      // Find outgoing edges
-      Object.values(state.edges || {}).forEach(edge => {
-        if (edge.source === current && !edge.isDeleted) {
-          queue.push(edge.target);
-        }
+
+      Object.values(state.edges || {}).forEach(e => {
+        if (e.source === current && !e.isDeleted) queue.push(e.target);
       });
     }
-    
     return false;
   }
 
-  /**
-   * Sort operations by vector clock (causal order)
-   * @private
-   */
   _sortOperationsByVectorClock(operations) {
     return operations.sort((a, b) => {
-      const clockA = a.vectorClock || a.vc || {};
-      const clockB = b.vectorClock || b.vc || {};
-      
-      const comparison = vectorClockService.compare(
-        vectorClockService.fromObject(clockA),
-        vectorClockService.fromObject(clockB)
+      const c = vectorClockService.compare(
+        vectorClockService.fromObject(a.vectorClock || {}),
+        vectorClockService.fromObject(b.vectorClock || {})
       );
-      
-      if (comparison === 'before') return -1;
-      if (comparison === 'after') return 1;
-      
-      // Concurrent - sort by timestamp
+      if (c === 'before') return -1;
+      if (c === 'after') return 1;
       return (a.timestamp || 0) - (b.timestamp || 0);
     });
   }
 
-  /**
-   * CRDT operations - Node Create
-   * @private
-   */
   _applyNodeCreate(draft, operation) {
     if (!draft.nodes) draft.nodes = {};
-    
     const nodeId = operation.nodeId || operation.node?.id;
-    const node = operation.node || operation.data;
-    
+    const node = operation.node || {};
     draft.nodes[nodeId] = {
       id: nodeId,
-      label: node.label || node.text || 'New Node',
+      label: node.label || 'New Node',
       position: node.position || { x: 0, y: 0 },
-      color: node.color || '#3b82f6',
-      shape: node.shape || 'circle',
-      createdAt: new Date().toISOString(),
-      createdBy: operation.userId,
+      vectorClock: operation.vectorClock || { initial: 0 },
       isDeleted: false
     };
   }
 
-  /**
-   * CRDT operations - Node Update
-   * @private
-   */
   _applyNodeUpdate(draft, operation) {
     if (!draft.nodes) draft.nodes = {};
-    
     const nodeId = operation.nodeId || operation.node?.id;
-    const updates = operation.updates || operation.node;
-    
-    if (!draft.nodes[nodeId]) {
-      logger.warn(`Cannot update non-existent node: ${nodeId}`);
-      return;
-    }
-    
-    const node = draft.nodes[nodeId];
-    
-    if (updates.label !== undefined) node.label = updates.label;
-    if (updates.text !== undefined) node.label = updates.text;
-    if (updates.position !== undefined) node.position = updates.position;
-    if (updates.color !== undefined) node.color = updates.color;
-    if (updates.shape !== undefined) node.shape = updates.shape;
-    
-    node.lastModified = new Date().toISOString();
-    node.lastModifiedBy = operation.userId;
+    if (!draft.nodes[nodeId]) return;
+    if (operation.updates?.label !== undefined)
+      draft.nodes[nodeId].label = operation.updates.label;
+
+    if (operation.vectorClock) draft.nodes[nodeId].vectorClock = operation.vectorClock;
   }
 
-  /**
-   * CRDT operations - Node Delete
-   * @private
-   */
   _applyNodeDelete(draft, operation) {
     if (!draft.nodes) draft.nodes = {};
-    
-    const nodeId = operation.nodeId || operation.node?.id;
-    
-    if (!draft.nodes[nodeId]) {
-      logger.warn(`Cannot delete non-existent node: ${nodeId}`);
-      return;
-    }
-    
-    // Soft delete
-    draft.nodes[nodeId].isDeleted = true;
-    draft.nodes[nodeId].deletedAt = new Date().toISOString();
-    draft.nodes[nodeId].deletedBy = operation.userId;
+    if (draft.nodes[operation.nodeId])
+      draft.nodes[operation.nodeId].isDeleted = true;
   }
 
-  /**
-   * CRDT operations - Node Move
-   * @private
-   */
   _applyNodeMove(draft, operation) {
-    if (!draft.nodes) draft.nodes = {};
-    
-    const nodeId = operation.nodeId;
-    const position = operation.position;
-    
-    if (!draft.nodes[nodeId]) {
-      logger.warn(`Cannot move non-existent node: ${nodeId}`);
-      return;
-    }
-    
-    draft.nodes[nodeId].position = position;
-    draft.nodes[nodeId].lastModified = new Date().toISOString();
+    if (draft.nodes?.[operation.nodeId])
+      draft.nodes[operation.nodeId].position = operation.position;
   }
 
-  /**
-   * CRDT operations - Edge Create
-   * @private
-   */
   _applyEdgeCreate(draft, operation) {
     if (!draft.edges) draft.edges = {};
-    
-    const edgeId = operation.edgeId || operation.edge?.id || `edge_${Date.now()}`;
-    const source = operation.source || operation.edge?.from;
-    const target = operation.target || operation.edge?.to;
-    
-    draft.edges[edgeId] = {
-      id: edgeId,
-      source: source,
-      target: target,
-      createdAt: new Date().toISOString(),
-      createdBy: operation.userId,
+    const id = operation.edgeId || `edge_${Date.now()}`;
+    draft.edges[id] = {
+      id,
+      source: operation.source,
+      target: operation.target,
       isDeleted: false
     };
   }
 
-  /**
-   * CRDT operations - Edge Delete
-   * @private
-   */
   _applyEdgeDelete(draft, operation) {
-    if (!draft.edges) draft.edges = {};
-    
-    const edgeId = operation.edgeId;
-    
-    if (!draft.edges[edgeId]) {
-      logger.warn(`Cannot delete non-existent edge: ${edgeId}`);
-      return;
-    }
-    
-    draft.edges[edgeId].isDeleted = true;
-    draft.edges[edgeId].deletedAt = new Date().toISOString();
-    draft.edges[edgeId].deletedBy = operation.userId;
+    if (draft.edges?.[operation.edgeId])
+      draft.edges[operation.edgeId].isDeleted = true;
   }
 
-  /**
-   * Extract plain state from Automerge document
-   * @private
-   */
   _extractState(doc) {
     return {
       nodes: doc.nodes || {},
@@ -688,23 +436,12 @@ class ConflictResolver {
     };
   }
 
-  /**
-   * Clear document cache for a map
-   * @param {String} mapId - Map identifier
-   */
   clearCache(mapId) {
     this.documentCache.delete(mapId);
-    logger.info(`🗑️  Cleared CRDT cache for map: ${mapId}`);
   }
 
-  /**
-   * Get document state for debugging
-   * @param {String} mapId - Map identifier
-   * @returns {Object} Document state
-   */
   getState(mapId) {
-    const doc = this.getDocument(mapId);
-    return this._extractState(doc);
+    return this._extractState(this.getDocument(mapId));
   }
 }
 
