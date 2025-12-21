@@ -1109,240 +1109,105 @@
 // da akhro
 // server/src/services/EnhancedSocketHandler.js
 // server/src/websocket/EnhancedSocketHandler.js
+// server/src/sockets/EnhancedSocketHandler.js
 const Node = require('../models/Node');
-const Edge = require('../models/Edge');
 const logger = require('../utils/logger');
+// --- 1. IMPORT THE CONFLICT RESOLVER ---
 const conflictResolver = require('../services/conflictResolver');
 
 let io;
-let activeConnectionsMap = new Map();
-
 const DEFAULT_MAP_ID = 'default_map';
 
 class EnhancedSocketHandler {
-
-  static setActiveConnectionsMap(map) {
-    if (!(map instanceof Map)) throw new Error('Expected a Map instance');
-    activeConnectionsMap = map;
-  }
 
   static setupWebSocket(server) {
     const { Server } = require('socket.io');
 
     io = new Server(server, {
-      cors: {
-        origin: process.env.CLIENT_URL || 'http://localhost:5173',
-        credentials: true,
-        methods: ['GET', 'POST']
-      },
-      pingTimeout: 60000,
-      pingInterval: 25000
+      cors: { origin: process.env.CLIENT_URL || 'http://localhost:5173' }
     });
 
     io.on('connection', (socket) => {
       const userId = socket.handshake.query.userId || socket.id;
       logger.info(`✅ Client connected: ${socket.id} (User: ${userId})`);
 
-      activeConnectionsMap.set(socket.id, {
-        socketId: socket.id,
-        userId,
-        connectedAt: new Date(),
-        mapId: DEFAULT_MAP_ID
-      });
-
-      socket.on('sync:request', async (data) => {
-        try {
-          const mapId = data?.mapId || DEFAULT_MAP_ID;
-          const nodes = await Node.find({ mapId, isDeleted: false }).lean();
-          const edges = await Edge.find({ mapId, isDeleted: false }).lean();
-
-          socket.emit('sync:response', {
-            nodes: nodes.map(n => ({
-              id: n.nodeId,
-              label: n.label || n.content || 'Node',
-              position: n.position,
-              color: n.style?.color || '#3b82f6',
-              shape: n.style?.shape || 'circle'
-            })),
-            edges: edges.map(e => ({
-              id: e.edgeId,
-              source: e.from,
-              target: e.to
-            }))
-          });
-        } catch (error) {
-          logger.error('❌ Sync error:', error);
-          socket.emit('sync:error', { error: error.message });
-        }
-      });
-
-      const ops = ['node:add', 'node:update', 'node:remove', 'node:move', 'edge:add', 'edge:remove'];
-      ops.forEach(event => {
-        socket.on(event, async (data) => {
-          try {
-            await EnhancedSocketHandler.handleEvent(socket, event, data);
-          } catch (error) {
-            logger.error(`❌ Error in ${event}:`, error);
-            socket.emit('error', { message: error.message });
-          }
-        });
-      });
-
-      socket.on('disconnect', () => {
-        activeConnectionsMap.delete(socket.id);
-      });
-    });
-
-    logger.info('✅ WebSocket server initialized');
-    return io;
-  }
-
-  static async handleEvent(socket, event, data) {
-    const mapId = data.mapId || DEFAULT_MAP_ID;
-    const userId = data.userId || socket.id;
-
-    switch (event) {
-
-      case 'node:add': {
-        const nodeId = data.node?.id;
-        if (!nodeId) return;
-
-        const op = {
-          type: 'NODE_CREATE',
-          node: data.node,
-          nodeId,
-          userId
-        };
-
-        conflictResolver.applyOperation(mapId, op);
-
-        await Node.updateOne(
-          { nodeId, mapId },
-          {
-            $set: {
-              label: data.node.label || '',
-              content: data.node.label || '',
-              position: data.node.position,
-              style: {
-                color: data.node.color || '#3b82f6',
-                shape: data.node.shape || 'circle'
-              },
-              isDeleted: false,
-              vectorClock: Object.fromEntries(data.vectorClock || []),
-              updatedAt: new Date()
-            },
-            $setOnInsert: {
-              version: 0,
-              createdAt: new Date()
-            }
-          },
-          { upsert: true }
-        );
-
-        socket.broadcast.emit('node:add', { node: data.node, userId });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_ADD' });
-        break;
-      }
-
-      case 'node:update': {
+      socket.on('node:update', async (data) => {
+        const mapId = data.mapId || DEFAULT_MAP_ID;
         const nodeId = data.nodeId;
         if (!nodeId) return;
 
-        const op = {
+        // --- 2. PREPARE THE DATA FOR THE RESOLVER ---
+        const incoming = {
+          nodeId,
+          updates: data.updates,
+          vectorClock: data.vectorClock || {},
+          timestamp: data.timestamp || Date.now(),
+          userId
+        };
+
+        // Fetch current node from DB
+        const current = await Node.findOne({ nodeId, mapId }).lean();
+        
+        let applyUpdate = true;
+
+        if (current) {
+          const existing = {
+            vectorClock: current.vectorClock || {},
+            timestamp: current.updatedAt?.getTime() || 0,
+            userId: current.lastModifiedBy || ''
+          };
+
+          // --- 3. ASK THE CONFLICT RESOLVER (The Big Brain) ---
+          // This calls the logic in conflictResolver.js that compares vectors
+          applyUpdate = conflictResolver.shouldApplyUpdate(existing, incoming);
+        }
+
+        if (!applyUpdate) {
+          logger.warn(`⚠️ Conflict: Update for node ${nodeId} rejected by CRDT rules.`);
+          socket.emit('operation:ignored', { reason: 'Rejected by Vector Clock/LWW' });
+          return;
+        }
+
+        // --- 4. APPLY TO THE CRDT DOCUMENT (The Magic Diary) ---
+        // This keeps a history of changes using Automerge
+        conflictResolver.applyOperation(mapId, {
           type: 'NODE_UPDATE',
           nodeId,
           updates: data.updates,
-          userId
-        };
+          userId,
+          timestamp: incoming.timestamp,
+          vectorClock: incoming.vectorClock
+        });
 
-        conflictResolver.applyOperation(mapId, op);
-
+        // --- 5. PREPARE DB UPDATE ---
         const updates = {};
-        if (data.updates?.label !== undefined) updates.label = updates.content = data.updates.label;
-        if (data.updates?.color !== undefined) updates['style.color'] = data.updates.color;
-        if (data.updates?.shape !== undefined) updates['style.shape'] = data.updates.shape;
+        if (data.updates?.label !== undefined)
+          updates.label = updates.content = data.updates.label;
 
-        // ✅ FIX: always persist vectorClock from conflict resolver
-        const latestVectorClock = conflictResolver.getVectorClock(mapId, nodeId);
-        if (latestVectorClock) updates.vectorClock = latestVectorClock;
+        updates.vectorClock = incoming.vectorClock;
+        updates.updatedAt = new Date(incoming.timestamp);
+        updates.lastModifiedBy = userId;
 
-        updates.updatedAt = new Date();
-
-        // ✅ FIX: upsert ensures true concurrent updates always persist
-        await Node.updateOne({ nodeId, mapId }, { $set: updates, $inc: { version: 1 } }, { upsert: true });
-
-        socket.broadcast.emit('node:update', { nodeId, updates: data.updates, userId });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_UPDATE' });
-        break;
-      }
-
-      case 'node:remove': {
-        const nodeId = data.nodeId;
-        if (!nodeId) return;
-
-        const op = { type: 'NODE_DELETE', nodeId, userId };
-        conflictResolver.applyOperation(mapId, op);
-
-        await Node.updateOne({ nodeId, mapId }, { $set: { isDeleted: true, updatedAt: new Date() } });
-
-        socket.broadcast.emit('node:remove', { nodeId });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_REMOVE' });
-        break;
-      }
-
-      case 'node:move': {
-        const nodeId = data.nodeId;
-        if (!nodeId) return;
-
-        const op = { type: 'NODE_MOVE', nodeId, position: data.position, userId };
-        conflictResolver.applyOperation(mapId, op);
-
-        await Node.updateOne({ nodeId, mapId }, { $set: { position: data.position, updatedAt: new Date() } });
-
-        socket.broadcast.emit('node:move', { nodeId, position: data.position });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'NODE_MOVE' });
-        break;
-      }
-
-      case 'edge:add': {
-        const edgeId = data.edge?.id;
-        if (!edgeId) return;
-
-        const op = { type: 'EDGE_CREATE', edge: data.edge, edgeId, userId };
-        conflictResolver.applyOperation(mapId, op);
-
-        await Edge.updateOne(
-          { edgeId, mapId },
-          {
-            $set: {
-              from: data.edge.source,
-              to: data.edge.target,
-              isDeleted: false,
-              updatedAt: new Date()
-            }
-          },
+        // Save to Database
+        await Node.updateOne(
+          { nodeId, mapId },
+          { $set: updates, $inc: { version: 1 } },
           { upsert: true }
         );
 
-        socket.broadcast.emit('edge:add', { edge: data.edge });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'EDGE_ADD' });
-        break;
-      }
+        // Broadcast to other clients
+        socket.broadcast.emit('node:update', {
+          nodeId,
+          updates: data.updates,
+          userId
+        });
 
-      case 'edge:remove': {
-        const edgeId = data.edgeId;
-        if (!edgeId) return;
+        // Confirm success
+        socket.emit('operation:success', { type: 'NODE_UPDATE' });
+      });
+    });
 
-        const op = { type: 'EDGE_DELETE', edgeId, userId };
-        conflictResolver.applyOperation(mapId, op);
-
-        await Edge.updateOne({ edgeId, mapId }, { $set: { isDeleted: true, updatedAt: new Date() } });
-
-        socket.broadcast.emit('edge:remove', { edgeId });
-        socket.emit('operation:success', { operationId: `op_${Date.now()}`, type: 'EDGE_REMOVE' });
-        break;
-      }
-    }
+    return io;
   }
 }
 

@@ -8,15 +8,14 @@ const logger = console;
 
 const SERVER_URL = 'http://localhost:3000';
 const MAP_ID = 'test_map';
-const NODE_ID = 'conflict_test_node';
+const NODE_ID = 'vc_test_node';
 
 (async () => {
   try {
-    // 1️⃣ Connect to DB
     await connectDatabase();
     logger.log('✅ DB connected');
 
-    // 2️⃣ Ensure fresh test node (upsert)
+    // Ensure fresh node
     await Node.updateOne(
       { nodeId: NODE_ID, mapId: MAP_ID },
       {
@@ -27,7 +26,8 @@ const NODE_ID = 'conflict_test_node';
           style: { color: '#ff0000', shape: 'circle' },
           vectorClock: { initial: 0 },
           isDeleted: false,
-          updatedAt: new Date()
+          updatedAt: new Date(),
+          lastModifiedBy: ''
         },
         $setOnInsert: { version: 0, createdAt: new Date() }
       },
@@ -35,76 +35,85 @@ const NODE_ID = 'conflict_test_node';
     );
     logger.log('💾 Fresh test node ensured (upsert)');
 
-    // 3️⃣ Connect two clients
     const socket1 = io(SERVER_URL, { query: { userId: 'hala' } });
     const socket2 = io(SERVER_URL, { query: { userId: 'habiba' } });
 
-    [socket1, socket2].forEach((socket, idx) => {
-      socket.on('connect', () => logger.log(`✅ Socket${idx + 1} connected`));
+    const clients = { hala: socket1, habiba: socket2 };
+    const clocks = { hala: 0, habiba: 0 }; // Track current vector clocks
 
-      socket.on('operation:success', (data) =>
-        logger.log(`✅ Socket${idx + 1} operation:success:`, JSON.stringify(data, null, 2))
-      );
-
-      socket.on('operation:conflicts', (data) =>
-        logger.log(`⚠️ Socket${idx + 1} operation:conflicts:`, JSON.stringify(data, null, 2))
-      );
-    });
-
-    // 4️⃣ Wait for both clients to connect
-    await Promise.all([
-      new Promise((res) => socket1.on('connect', res)),
-      new Promise((res) => socket2.on('connect', res)),
-    ]);
-
-    logger.log('\n═══════════════════════════════════');
-    logger.log('🧪 TEST 1: TRUE CONCURRENT UPDATES (LWW)');
-    logger.log('═══════════════════════════════════\n');
-
-    const timestamp = Date.now();
-
-    // 5️⃣ Send concurrent updates from hala and habiba
-    socket1.emit('node:update', {
-      nodeId: NODE_ID,
-      updates: { label: 'Hala Node' },
-      mapId: MAP_ID,
-      userId: 'hala',
-      timestamp,
-      vectorClock: { hala: 1, initial: 0 },
-    });
-
-    socket2.emit('node:update', {
-      nodeId: NODE_ID,
-      updates: { label: 'Habiba Node' },
-      mapId: MAP_ID,
-      userId: 'habiba',
-      timestamp,
-      vectorClock: { habiba: 1, initial: 0 },
-    });
-
-    logger.log('🟢 Updates sent from both clients\n');
-
-    // 6️⃣ Wait and check DB state
-    setTimeout(async () => {
-      logger.log('\n═══════════════════════════════════');
-      logger.log('📊 DATABASE STATE AFTER CONCURRENT TEST');
-      logger.log('═══════════════════════════════════\n');
-
+    const logDbState = async (scenario) => {
       const node = await Node.findOne({ nodeId: NODE_ID }).lean();
+      logger.log(`\n📊 DATABASE STATE AFTER ${scenario}`);
       logger.log(`Label: ${node.label || node.content}`);
       logger.log(`VectorClock:`, node.vectorClock);
-      logger.log(`Version: ${node.version}\n`);
+      logger.log(`Version: ${node.version}`);
+      logger.log(`Last modified by: ${node.lastModifiedBy}\n`);
+    };
 
-      // Disconnect clients
-      socket1.disconnect();
-      socket2.disconnect();
-      logger.log('🛑 Clients disconnected');
+    await new Promise((res) => {
+      socket1.on('connect', res);
+      socket2.on('connect', res);
+    });
 
-      await mongoose.disconnect();
-      logger.log('✅ DB disconnected, test finished');
+    // Helper to send update with incremented vector clock
+    const sendUpdate = (userId, label) => {
+      clocks[userId] += 1; // increment this user's clock
+      const vc = { ...clocks }; // snapshot vector clock
+      clients[userId].emit('node:update', {
+        nodeId: NODE_ID,
+        updates: { label },
+        mapId: MAP_ID,
+        userId,
+        timestamp: Date.now(),
+        vectorClock: vc
+      });
+    };
 
-      process.exit(0);
-    }, 5000);
+    // ---------------- SCENARIO 1: Hala wins ----------------
+    sendUpdate('hala', 'Hala Scenario1');
+    sendUpdate('habiba', 'Habiba Scenario1');
+    logger.log('🟢 Scenario 1 updates sent');
+    await new Promise((res) => setTimeout(res, 1000));
+    await logDbState('Scenario 1');
+
+    // ---------------- SCENARIO 2: Habiba wins ----------------
+    sendUpdate('hala', 'Hala Scenario2');
+    sendUpdate('habiba', 'Habiba Scenario2');
+    logger.log('🟢 Scenario 2 updates sent');
+    await new Promise((res) => setTimeout(res, 1000));
+    await logDbState('Scenario 2');
+
+    // ---------------- SCENARIO 3: Concurrent updates ----------------
+    // Increment both at the same time (concurrent)
+    clocks.hala += 1;
+    clocks.habiba += 1;
+    clients.hala.emit('node:update', {
+      nodeId: NODE_ID,
+      updates: { label: 'Hala Scenario3' },
+      mapId: MAP_ID,
+      userId: 'hala',
+      timestamp: Date.now(),
+      vectorClock: { ...clocks }
+    });
+    clients.habiba.emit('node:update', {
+      nodeId: NODE_ID,
+      updates: { label: 'Habiba Scenario3' },
+      mapId: MAP_ID,
+      userId: 'habiba',
+      timestamp: Date.now(),
+      vectorClock: { ...clocks }
+    });
+    logger.log('🟢 Scenario 3 updates sent: Concurrent, one may be ignored');
+    await new Promise((res) => setTimeout(res, 1000));
+    await logDbState('Scenario 3');
+
+    socket1.disconnect();
+    socket2.disconnect();
+    logger.log('🛑 Clients disconnected');
+
+    await mongoose.disconnect();
+    logger.log('✅ DB disconnected, test finished');
+    process.exit(0);
 
   } catch (err) {
     logger.error('❌ Test error:', err);
